@@ -1,5 +1,7 @@
 # cairn
 
+[![CI](https://github.com/JoeChala/cairn/actions/workflows/ci.yml/badge.svg)](https://github.com/JoeChala/cairn/actions/workflows/ci.yml)
+
 **A shared-store dependency manager.** Download each package once, keep it in one
 immutable store, and give every project a `.venv` that links into it.
 
@@ -93,8 +95,25 @@ C compiler is needed on first build.
 ```bash
 cargo build --workspace
 cargo test --workspace
-cargo clippy --workspace --all-targets
 ```
+
+### Checks CI runs
+
+Run these before pushing; CI runs exactly the same commands (`.github/workflows/ci.yml`):
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+cargo +1.89 check --workspace --all-targets --locked   # the minimum supported Rust version
+```
+
+`cargo fmt --all` fixes formatting (the width is set in `rustfmt.toml`). When you raise `rust-version`
+in `Cargo.toml`, change the toolchain in the `msrv` job too.
+
+The real-`uv` end-to-end suite is a separate workflow (`e2e.yml`): it runs on `main`, weekly, and on
+demand, so a PyPI outage cannot block a merge.
 
 Some linker tests exercise the cross-filesystem fallback and need `/dev/shm` to be on a
 different device from the temp directory; they skip themselves otherwise.

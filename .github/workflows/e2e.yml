@@ -1,0 +1,33 @@
+name: End-to-end (real uv + PyPI)
+
+# These tests talk to the real package index, so they are kept out of the required CI:
+# a PyPI hiccup must not block a merge. They run on main, weekly (to catch uv changes,
+# since cairn parses uv's output), and on demand.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v6
+      - run: uv --version && python3 --version
+      - run: cargo test -p cairn-engine --test e2e --locked -- --ignored --test-threads=2
