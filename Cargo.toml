@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = ["crates/cairn-core", "crates/cairn-store", "crates/cairn-link", "crates/cairn-cli"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.89"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
