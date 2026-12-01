@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/cairn-core", "crates/cairn-store", "crates/cairn-link", "crates/cairn-cli"]
+members = ["crates/cairn-core", "crates/cairn-store", "crates/cairn-link", "crates/cairn-registry", "crates/cairn-cli"]
 
 [workspace.package]
 version = "0.0.1"

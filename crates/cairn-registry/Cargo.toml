@@ -1,0 +1,17 @@
+[package]
+name = "cairn-registry"
+description = "SQLite registry of projects and the store entries they use, for cairn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cairn-core = { path = "../cairn-core" }
+rusqlite = { version = "0.37", features = ["bundled"] }
+
+[dev-dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
+
+[lints]
+workspace = true

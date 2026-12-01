@@ -72,13 +72,13 @@ database sits behind a trait.
 | [`cairn-store`](crates/cairn-store) | Filesystem `Store`: staged, atomic, read-only entries; `flock` locking | done |
 | [`cairn-link`](crates/cairn-link) | Filesystem `Linker` and the per-environment `Receipt` | done |
 | [`cairn-cli`](crates/cairn-cli) | The `cairn` binary (published as the `cairn-pm` crate) | stub |
-| registry | SQLite index of projects and the store entries they use | planned |
+| [`cairn-registry`](crates/cairn-registry) | SQLite index of projects and the store entries they use | done |
 | Python ecosystem | `uv`-backed resolver and fetcher; how a package maps onto a venv | planned |
 | engine | Orchestration, locking, and the conflict-proposal workflow | planned |
 
 ## Building and testing
 
-Requires Rust 1.89 or newer and Linux (the store and linker use Unix file semantics).
+Requires Rust 1.89 or newer and Linux (the store and linker use Unix file semantics). The SQLite library is bundled, so a C compiler is needed on first build.
 
 ```bash
 cargo build --workspace
@@ -91,8 +91,7 @@ different device from the temp directory; they skip themselves otherwise.
 
 ## Roadmap
 
-1. SQLite registry of projects.
-2. Python ecosystem: `uv` resolver and fetcher, and the mapping of a package onto a venv
+1. Python ecosystem: `uv` resolver and fetcher, and the mapping of a package onto a venv
    (per-file links, copied `dist-info`, generated entry points, `.pth` handling).
-3. Engine and CLI commands.
-4. Cargo support.
+2. Engine and CLI commands.
+3. Cargo support.

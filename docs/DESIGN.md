@@ -37,8 +37,19 @@ than `entry_grace`. The nlink check can only veto a deletion, never authorise on
   directory created by package A stays (empty) after A and B are both removed. Harmless.
 - Receipt (`<env>/.cairn/receipt.json`, versioned, atomic write) is the ground truth of an env.
 
+## Registry (`cairn-registry`)
+- SQLite (bundled), WAL + 5s busy timeout, immediate transactions; schema versioned with
+  `PRAGMA user_version`, and a database from a newer cairn is refused rather than guessed at.
+- Tables: `projects(id, eco, project_dir, env UNIQUE, last_seen)` and `env_entries` (cascade
+  on project delete, indexed by store key for reverse lookup).
+- `set_env_contents` replaces a project's entries in one transaction. `upsert_project` with the
+  same id follows a moved project; a *different* id at an existing env path evicts the stale
+  record (the venv was recreated). `touch`/`set_env_contents` on an unknown project is an error;
+  `forget` is idempotent.
+- It is a derived index: if it is lost or corrupt it is rebuilt from the per-env receipts
+  (`cairn doctor`, not written yet). It is never the only record of what an env contains.
+
 ## Next
-1. SQLite registry.
-2. Python ecosystem: uv resolver/fetcher, `materialize` (per-file links, copied dist-info,
+1. Python ecosystem: uv resolver/fetcher, `materialize` (per-file links, copied dist-info,
    generated entry points, `.pth` handling).
-3. Engine (orchestration, project locking) and CLI commands.
+2. Engine (orchestration, project locking, registry rebuild from receipts) and CLI commands.
