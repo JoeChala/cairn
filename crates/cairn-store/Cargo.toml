@@ -1,0 +1,13 @@
+[package]
+name = "cairn-store"
+description = "Filesystem implementation of cairn's immutable package store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cairn-core = { path = "../cairn-core" }
+
+[lints]
+workspace = true
