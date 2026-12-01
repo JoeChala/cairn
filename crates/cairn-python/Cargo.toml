@@ -1,0 +1,17 @@
+[package]
+name = "cairn-python"
+description = "Python ecosystem for cairn: uv-backed resolver, fetcher, manifest editor and venv layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cairn-core = { path = "../cairn-core" }
+cairn-link = { path = "../cairn-link" }
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+toml = "0.9"
+
+[lints]
+workspace = true

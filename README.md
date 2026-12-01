@@ -3,9 +3,9 @@
 **A shared-store dependency manager.** Download each package once, keep it in one
 immutable store, and give every project a `.venv` that links into it.
 
-> **Status: early development.** The storage and linking layers work and are tested.
-> There is no usable command line yet. Python comes first (via [`uv`](https://github.com/astral-sh/uv));
-> Cargo support is a later goal.
+> **Status: early development.** `cairn init` and `cairn serve` work for Python projects
+> (resolution and downloads are delegated to [`uv`](https://github.com/astral-sh/uv)).
+> Garbage collection, `requirements.txt` import, conflict proposals and Cargo support are not built yet.
 
 ## Why
 
@@ -47,19 +47,26 @@ cairn aims to fix that:
 
 The design is explained in [docs/DESIGN.md](docs/DESIGN.md).
 
-## Planned commands
-
-Not implemented yet; this is the intended surface.
+## Usage
 
 ```bash
-cairn init                      # detect the ecosystem from pyproject.toml / Cargo.toml
-cairn add requests "flask>=3"   # resolve, fetch what is missing, link into .venv
-cairn import requirements.txt
-cairn sync                      # reconcile .venv with the lockfile
-cairn ls --unused               # store entries no live project references
-cairn gc --dry-run              # show what would be reclaimed, then `cairn gc`
-cairn doctor                    # repair dangling links, rebuild the registry
+cairn serve requests "flask>=3"   # no pyproject.toml? one is created. Adds the packages and builds .venv
+cairn init                        # pyproject.toml already here? build .venv from it
 ```
+
+- **`cairn init`** sets up `.venv` for the `pyproject.toml` in the current folder (it fails with a
+  hint if there is none). Run it again after editing the file and the venv follows: removed
+  packages are unlinked and changed versions are swapped.
+- **`cairn serve <packages>`** is `uv add` plus `init`. Without a `pyproject.toml` it first creates a
+  minimal one, so the project stays reproducible (`uv.lock` is written next to it). If the very
+  first `serve` fails, nothing is left behind. Without package names it behaves like `init`.
+- Options: `--python 3.12` (or a path), `--link-mode hardlink|symlink|copy`, `--offline`,
+  `-C <dir>`, `--lang python`.
+- Data lives in `$CAIRN_HOME`, else `$XDG_DATA_HOME/cairn`, else `~/.local/share/cairn`
+  (the `store/` and `registry.db`). Keep your projects on the same filesystem as this folder to
+  get hardlinks; otherwise cairn falls back to symlinks and tells you so.
+
+Planned, not built yet: `import requirements.txt`, `ls --unused`, `gc`, `doctor`.
 
 ## Project layout
 
@@ -71,14 +78,17 @@ database sits behind a trait.
 | [`cairn-core`](crates/cairn-core) | Domain types, ports (traits), and the pure planners `plan` and `plan_gc` | done |
 | [`cairn-store`](crates/cairn-store) | Filesystem `Store`: staged, atomic, read-only entries; `flock` locking | done |
 | [`cairn-link`](crates/cairn-link) | Filesystem `Linker` and the per-environment `Receipt` | done |
-| [`cairn-cli`](crates/cairn-cli) | The `cairn` binary (published as the `cairn-pm` crate) | stub |
+| [`cairn-python`](crates/cairn-python) | Python ecosystem: `uv`-backed resolver, fetcher and manifest editor; how a package maps onto a venv | done |
+| [`cairn-engine`](crates/cairn-engine) | Orchestration: `init`, `serve`, the reconcile loop, project locking | done |
+| [`cairn-cli`](crates/cairn-cli) | The `cairn` binary (published as the `cairn-pm` crate) | `init`, `serve` |
 | [`cairn-registry`](crates/cairn-registry) | SQLite index of projects and the store entries they use | done |
-| Python ecosystem | `uv`-backed resolver and fetcher; how a package maps onto a venv | planned |
-| engine | Orchestration, locking, and the conflict-proposal workflow | planned |
+| conflict proposals, `gc`, `doctor`, `import` | See the roadmap | planned |
 
 ## Building and testing
 
-Requires Rust 1.89 or newer and Linux (the store and linker use Unix file semantics). The SQLite library is bundled, so a C compiler is needed on first build.
+Requires Rust 1.89 or newer, Linux (the store and linker use Unix file semantics), and
+[`uv`](https://docs.astral.sh/uv/) on `PATH` (or set `CAIRN_UV`). The SQLite library is bundled, so a
+C compiler is needed on first build.
 
 ```bash
 cargo build --workspace
@@ -89,9 +99,17 @@ cargo clippy --workspace --all-targets
 Some linker tests exercise the cross-filesystem fallback and need `/dev/shm` to be on a
 different device from the temp directory; they skip themselves otherwise.
 
+The engine is tested twice: against a fake ecosystem (fast, offline, runs by default) and
+end to end against the real `uv` and PyPI. The second set needs the network, so it is opt-in:
+
+```bash
+cargo test -p cairn-engine --test e2e -- --ignored
+```
+
 ## Roadmap
 
-1. Python ecosystem: `uv` resolver and fetcher, and the mapping of a package onto a venv
-   (per-file links, copied `dist-info`, generated entry points, `.pth` handling).
-2. Engine and CLI commands.
-3. Cargo support.
+1. `cairn gc` and `cairn ls --unused`: dead-project detection and reclaiming the store.
+2. Conflict proposals: structured fixes for resolution failures, applied interactively or with `--auto`,
+   with an audit log.
+3. `cairn import requirements.txt`, and `cairn doctor` (rebuild the registry from the receipts).
+4. Cargo support.

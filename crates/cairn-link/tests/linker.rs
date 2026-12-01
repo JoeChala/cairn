@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cairn_core::{
-    EcosystemId, EnvRoot, FileAction, LinkMode, Linker, Materialization, PackageName, ProjectId,
-    Store, StoreKey, StoredArtifact, Variant,
+    EcosystemId, EnvRoot, FileAction, LinkMode, Linker, Materialization, PackageName, ProjectId, Store, StoreKey,
+    StoredArtifact, Variant,
 };
 use cairn_link::receipt::Receipt;
 use cairn_link::FsLinker;
@@ -19,7 +19,11 @@ impl TempDir {
         Self::in_dir(&std::env::temp_dir())
     }
     fn in_dir(base: &Path) -> Self {
-        let p = base.join(format!("cairn-link-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let p = base.join(format!(
+            "cairn-link-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
         fs::create_dir_all(&p).unwrap();
         Self(p)
     }
@@ -56,10 +60,16 @@ fn artifact(store_dir: &Path, name: &str, files: &[(&str, &str)]) -> (FsStore, S
 }
 
 fn link(from: &str, to: &str) -> FileAction {
-    FileAction::Link { from: from.into(), to: to.into() }
+    FileAction::Link {
+        from: from.into(),
+        to: to.into(),
+    }
 }
 fn mat(art: &StoredArtifact, actions: Vec<FileAction>) -> Materialization {
-    Materialization { key: art.key.clone(), actions }
+    Materialization {
+        key: art.key.clone(),
+        actions,
+    }
 }
 fn new_env(t: &TempDir) -> EnvRoot {
     let root = t.0.join("venv");
@@ -83,7 +93,13 @@ fn hardlink_shares_inodes_and_store_sees_the_links_come_and_go() {
     let t = TempDir::new();
     let (store, art) = artifact(&t.0.join("store"), "six", &[("six.py", "v1"), ("data/x.txt", "d")]);
     let env = new_env(&t);
-    let m = mat(&art, vec![link("six.py", &format!("{SP}/six.py")), link("data/x.txt", &format!("{SP}/six/data/x.txt"))]);
+    let m = mat(
+        &art,
+        vec![
+            link("six.py", &format!("{SP}/six.py")),
+            link("data/x.txt", &format!("{SP}/six/data/x.txt")),
+        ],
+    );
 
     let out = FsLinker::default().apply(&art, &env, &m, LinkMode::Hardlink).unwrap();
     assert_eq!(out.mode, LinkMode::Hardlink);
@@ -122,7 +138,11 @@ fn copy_mode_is_independent_and_writable_even_from_a_readonly_store() {
     assert_eq!(out.mode, LinkMode::Copy);
     let dst = env.0.join(SP).join("rich.py");
     assert_ne!(ino(&art.root.join("rich.py")), ino(&dst));
-    assert_ne!(fs::metadata(&dst).unwrap().permissions().mode() & 0o200, 0, "copy must be writable");
+    assert_ne!(
+        fs::metadata(&dst).unwrap().permissions().mode() & 0o200,
+        0,
+        "copy must be writable"
+    );
 }
 
 #[test]
@@ -133,14 +153,25 @@ fn copy_and_write_actions_create_real_files_regardless_of_link_mode() {
     let m = mat(
         &art,
         vec![
-            FileAction::Copy { from: "click-1.0.dist-info/RECORD".into(), to: format!("{SP}/click-1.0.dist-info/RECORD").into() },
-            FileAction::Write { to: "bin/click".into(), contents: b"#!/venv/bin/python\n".to_vec(), executable: true },
+            FileAction::Copy {
+                from: "click-1.0.dist-info/RECORD".into(),
+                to: format!("{SP}/click-1.0.dist-info/RECORD").into(),
+            },
+            FileAction::Write {
+                to: "bin/click".into(),
+                contents: b"#!/venv/bin/python\n".to_vec(),
+                executable: true,
+            },
         ],
     );
     FsLinker::default().apply(&art, &env, &m, LinkMode::Hardlink).unwrap();
 
     let rec = env.0.join(SP).join("click-1.0.dist-info/RECORD");
-    assert_ne!(ino(&art.root.join("click-1.0.dist-info/RECORD")), ino(&rec), "dist-info is copied, not linked");
+    assert_ne!(
+        ino(&art.root.join("click-1.0.dist-info/RECORD")),
+        ino(&rec),
+        "dist-info is copied, not linked"
+    );
     let script = env.0.join("bin/click");
     assert_eq!(fs::metadata(&script).unwrap().permissions().mode() & 0o777, 0o755);
     assert_eq!(read(&env, "bin/click"), "#!/venv/bin/python\n");
@@ -165,27 +196,43 @@ fn cross_device_dirs() -> Option<(TempDir, TempDir)> {
 
 #[test]
 fn hardlink_across_filesystems_falls_back_to_symlink() {
-    let Some((env_dir, store_dir)) = cross_device_dirs() else { return };
+    let Some((env_dir, store_dir)) = cross_device_dirs() else {
+        return;
+    };
     let (_s, art) = artifact(&store_dir.0, "pkg", &[("a.py", "a"), ("b.py", "b")]);
     let env = new_env(&env_dir);
-    let m = mat(&art, vec![link("a.py", &format!("{SP}/a.py")), link("b.py", &format!("{SP}/b.py"))]);
+    let m = mat(
+        &art,
+        vec![link("a.py", &format!("{SP}/a.py")), link("b.py", &format!("{SP}/b.py"))],
+    );
 
     let out = FsLinker::default().apply(&art, &env, &m, LinkMode::Hardlink).unwrap();
     assert_eq!(out.mode, LinkMode::Symlink);
     for f in ["a.py", "b.py"] {
-        assert!(fs::symlink_metadata(env.0.join(SP).join(f)).unwrap().file_type().is_symlink(), "one consistent mode per artifact");
+        assert!(
+            fs::symlink_metadata(env.0.join(SP).join(f))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "one consistent mode per artifact"
+        );
     }
 }
 
 #[test]
 fn strict_linker_refuses_to_fall_back_and_leaves_nothing_behind() {
-    let Some((env_dir, store_dir)) = cross_device_dirs() else { return };
+    let Some((env_dir, store_dir)) = cross_device_dirs() else {
+        return;
+    };
     let (_s, art) = artifact(&store_dir.0, "pkg", &[("a.py", "a")]);
     let env = new_env(&env_dir);
     let m = mat(&art, vec![link("a.py", &format!("{SP}/deep/a.py"))]);
 
     assert!(FsLinker::strict().apply(&art, &env, &m, LinkMode::Hardlink).is_err());
-    assert!(!env.0.join(SP).join("deep").exists(), "directories created for the failed apply are rolled back");
+    assert!(
+        !env.0.join(SP).join("deep").exists(),
+        "directories created for the failed apply are rolled back"
+    );
 }
 
 #[test]
@@ -195,7 +242,9 @@ fn fallbacks_only_go_downward() {
     let (_s, art) = artifact(&t.0.join("store"), "p", &[("a.py", "a")]);
     let env = new_env(&t);
     let m = mat(&art, vec![link("a.py", &format!("{SP}/a.py"))]);
-    let out = FsLinker::new(vec![LinkMode::Hardlink, LinkMode::Symlink]).apply(&art, &env, &m, LinkMode::Copy).unwrap();
+    let out = FsLinker::new(vec![LinkMode::Hardlink, LinkMode::Symlink])
+        .apply(&art, &env, &m, LinkMode::Copy)
+        .unwrap();
     assert_eq!(out.mode, LinkMode::Copy);
 }
 
@@ -207,13 +256,28 @@ fn path_traversal_and_absolute_paths_are_rejected_before_any_write() {
     let (_s, art) = artifact(&t.0.join("store"), "evil", &[("a.py", "a")]);
     let env = new_env(&t);
     let outside = t.0.join("outside.py");
-    for to in ["../outside.py", "lib/../../outside.py", outside.to_str().unwrap(), "", "./x"] {
+    for to in [
+        "../outside.py",
+        "lib/../../outside.py",
+        outside.to_str().unwrap(),
+        "",
+        "./x",
+    ] {
         let m = mat(&art, vec![link("a.py", &format!("{SP}/ok.py")), link("a.py", to)]);
-        assert!(FsLinker::default().apply(&art, &env, &m, LinkMode::Hardlink).is_err(), "to={to:?}");
-        assert!(!env.0.join(SP).join("ok.py").exists(), "validation happens before the first write");
+        assert!(
+            FsLinker::default().apply(&art, &env, &m, LinkMode::Hardlink).is_err(),
+            "to={to:?}"
+        );
+        assert!(
+            !env.0.join(SP).join("ok.py").exists(),
+            "validation happens before the first write"
+        );
     }
     let m = mat(&art, vec![link("../escape", &format!("{SP}/x.py"))]);
-    assert!(FsLinker::default().apply(&art, &env, &m, LinkMode::Hardlink).is_err(), "source traversal");
+    assert!(
+        FsLinker::default().apply(&art, &env, &m, LinkMode::Hardlink).is_err(),
+        "source traversal"
+    );
     assert!(!outside.exists());
 }
 
@@ -255,15 +319,34 @@ fn collision_with_another_package_fails_and_rolls_back_only_our_own_work() {
     let env = new_env(&t);
     let l = FsLinker::default();
 
-    l.apply(&a, &env, &mat(&a, vec![link("init.py", &format!("{SP}/ns/__init__.py"))]), LinkMode::Hardlink).unwrap();
+    l.apply(
+        &a,
+        &env,
+        &mat(&a, vec![link("init.py", &format!("{SP}/ns/__init__.py"))]),
+        LinkMode::Hardlink,
+    )
+    .unwrap();
 
     // `b` ships the same path with different content; its first file is placed, then the collision hits.
-    let mb = mat(&b, vec![link("only_b.py", &format!("{SP}/ns/only_b.py")), link("init.py", &format!("{SP}/ns/__init__.py"))]);
+    let mb = mat(
+        &b,
+        vec![
+            link("only_b.py", &format!("{SP}/ns/only_b.py")),
+            link("init.py", &format!("{SP}/ns/__init__.py")),
+        ],
+    );
     let err = l.apply(&b, &env, &mb, LinkMode::Hardlink).unwrap_err();
     assert!(err.0.contains("collision"), "{err:?}");
 
-    assert!(!env.0.join(SP).join("ns/only_b.py").exists(), "b's partial work was rolled back");
-    assert_eq!(read(&env, &format!("{SP}/ns/__init__.py")), "from-a", "a's file is untouched");
+    assert!(
+        !env.0.join(SP).join("ns/only_b.py").exists(),
+        "b's partial work was rolled back"
+    );
+    assert_eq!(
+        read(&env, &format!("{SP}/ns/__init__.py")),
+        "from-a",
+        "a's file is untouched"
+    );
 }
 
 #[test]
@@ -280,7 +363,13 @@ fn reapplying_is_idempotent_and_does_not_get_rolled_back_by_a_later_failure() {
     assert!(second.dirs.is_empty(), "second run created no directories");
 
     // Now a re-apply that fails midway must not delete the files from the first, successful apply.
-    let bad = mat(&art, vec![link("a.py", &format!("{SP}/p/a.py")), link("missing.py", &format!("{SP}/p/m.py"))]);
+    let bad = mat(
+        &art,
+        vec![
+            link("a.py", &format!("{SP}/p/a.py")),
+            link("missing.py", &format!("{SP}/p/m.py")),
+        ],
+    );
     assert!(l.apply(&art, &env, &bad, LinkMode::Hardlink).is_err());
     assert_eq!(read(&env, &format!("{SP}/p/a.py")), "a");
 }
@@ -291,7 +380,14 @@ fn remove_prunes_only_directories_it_created_never_site_packages() {
     let (_s, art) = artifact(&t.0.join("store"), "p", &[("a.py", "a")]);
     let env = new_env(&t);
     let l = FsLinker::default();
-    let out = l.apply(&art, &env, &mat(&art, vec![link("a.py", &format!("{SP}/pkg/sub/a.py"))]), LinkMode::Hardlink).unwrap();
+    let out = l
+        .apply(
+            &art,
+            &env,
+            &mat(&art, vec![link("a.py", &format!("{SP}/pkg/sub/a.py"))]),
+            LinkMode::Hardlink,
+        )
+        .unwrap();
     assert_eq!(out.dirs.len(), 2);
 
     l.remove(&env, &out).unwrap();
@@ -306,7 +402,14 @@ fn remove_keeps_directories_that_gained_other_content() {
     let (_s, art) = artifact(&t.0.join("store"), "p", &[("a.py", "a")]);
     let env = new_env(&t);
     let l = FsLinker::default();
-    let out = l.apply(&art, &env, &mat(&art, vec![link("a.py", &format!("{SP}/pkg/a.py"))]), LinkMode::Hardlink).unwrap();
+    let out = l
+        .apply(
+            &art,
+            &env,
+            &mat(&art, vec![link("a.py", &format!("{SP}/pkg/a.py"))]),
+            LinkMode::Hardlink,
+        )
+        .unwrap();
     fs::write(env.0.join(SP).join("pkg/user_file.py"), "mine").unwrap();
 
     l.remove(&env, &out).unwrap();
@@ -319,7 +422,11 @@ fn a_tampered_receipt_cannot_delete_outside_the_environment() {
     let env = new_env(&t);
     let victim = t.0.join("victim.txt");
     fs::write(&victim, "precious").unwrap();
-    let evil = cairn_core::LinkOutcome { mode: LinkMode::Hardlink, files: vec!["../victim.txt".into()], dirs: vec![] };
+    let evil = cairn_core::LinkOutcome {
+        mode: LinkMode::Hardlink,
+        files: vec!["../victim.txt".into()],
+        dirs: vec![],
+    };
     assert!(FsLinker::default().remove(&env, &evil).is_err());
     assert!(victim.exists());
 
@@ -327,7 +434,11 @@ fn a_tampered_receipt_cannot_delete_outside_the_environment() {
     fs::create_dir_all(&outside).unwrap();
     fs::write(outside.join("f"), "keep").unwrap();
     symlink(&outside, env.0.join("lib/trap")).unwrap();
-    let evil = cairn_core::LinkOutcome { mode: LinkMode::Hardlink, files: vec!["lib/trap/f".into()], dirs: vec![] };
+    let evil = cairn_core::LinkOutcome {
+        mode: LinkMode::Hardlink,
+        files: vec!["lib/trap/f".into()],
+        dirs: vec![],
+    };
     assert!(FsLinker::default().remove(&env, &evil).is_err());
     assert!(outside.join("f").exists());
 }
@@ -340,10 +451,19 @@ fn receipt_roundtrips_and_reports_installed_keys() {
     let (_s, art) = artifact(&t.0.join("store"), "six", &[("six.py", "s")]);
     let env = new_env(&t);
     let out = FsLinker::default()
-        .apply(&art, &env, &mat(&art, vec![link("six.py", &format!("{SP}/six/six.py"))]), LinkMode::Hardlink)
+        .apply(
+            &art,
+            &env,
+            &mat(&art, vec![link("six.py", &format!("{SP}/six/six.py"))]),
+            LinkMode::Hardlink,
+        )
         .unwrap();
 
-    assert_eq!(Receipt::load(&env).unwrap(), Receipt::default(), "missing receipt = fresh env");
+    assert_eq!(
+        Receipt::load(&env).unwrap(),
+        Receipt::default(),
+        "missing receipt = fresh env"
+    );
     let mut r = Receipt::new(Some(ProjectId("proj-1".into())));
     r.record(art.key.clone(), out.clone());
     r.save(&env).unwrap();
@@ -363,7 +483,15 @@ fn receipt_detects_missing_files_and_dangling_symlinks() {
     let (_s, art) = artifact(&t.0.join("store"), "p", &[("a.py", "a"), ("b.py", "b")]);
     let env = new_env(&t);
     let out = FsLinker::default()
-        .apply(&art, &env, &mat(&art, vec![link("a.py", &format!("{SP}/a.py")), link("b.py", &format!("{SP}/b.py"))]), LinkMode::Symlink)
+        .apply(
+            &art,
+            &env,
+            &mat(
+                &art,
+                vec![link("a.py", &format!("{SP}/a.py")), link("b.py", &format!("{SP}/b.py"))],
+            ),
+            LinkMode::Symlink,
+        )
         .unwrap();
     let mut r = Receipt::new(None);
     r.record(art.key.clone(), out);
@@ -372,7 +500,10 @@ fn receipt_detects_missing_files_and_dangling_symlinks() {
     fs::remove_file(env.0.join(SP).join("a.py")).unwrap(); // venv file deleted
     force_remove_all(&art.root).unwrap(); // store entry gone: b.py is now a dangling symlink
     let bad = r.dangling(&env);
-    assert_eq!(bad, vec![PathBuf::from(format!("{SP}/a.py")), PathBuf::from(format!("{SP}/b.py"))]);
+    assert_eq!(
+        bad,
+        vec![PathBuf::from(format!("{SP}/a.py")), PathBuf::from(format!("{SP}/b.py"))]
+    );
 }
 
 #[test]
@@ -383,11 +514,21 @@ fn receipt_rejects_corrupt_and_future_versions_and_take_enables_removal() {
     fs::write(Receipt::path(&env), "{ not json").unwrap();
     assert!(Receipt::load(&env).is_err());
     fs::write(Receipt::path(&env), r#"{"version":99,"project_id":null,"entries":[]}"#).unwrap();
-    assert!(Receipt::load(&env).unwrap_err().0.contains("unsupported receipt version"));
+    assert!(Receipt::load(&env)
+        .unwrap_err()
+        .0
+        .contains("unsupported receipt version"));
 
     let mut r = Receipt::new(None);
     let k = key("x");
-    r.record(k.clone(), cairn_core::LinkOutcome { mode: LinkMode::Copy, files: vec![], dirs: vec![] });
+    r.record(
+        k.clone(),
+        cairn_core::LinkOutcome {
+            mode: LinkMode::Copy,
+            files: vec![],
+            dirs: vec![],
+        },
+    );
     assert!(r.take(&k).is_some());
     assert!(r.take(&k).is_none());
     assert!(r.installed().is_empty());

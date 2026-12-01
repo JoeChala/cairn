@@ -19,9 +19,7 @@ use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cairn_core::{
-    EnvRoot, FileAction, LinkError, LinkMode, LinkOutcome, Linker, Materialization, StoredArtifact,
-};
+use cairn_core::{EnvRoot, FileAction, LinkError, LinkMode, LinkOutcome, Linker, Materialization, StoredArtifact};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -41,7 +39,9 @@ pub struct FsLinker {
 impl Default for FsLinker {
     /// hardlink -> symlink -> copy
     fn default() -> Self {
-        Self { fallbacks: vec![LinkMode::Symlink, LinkMode::Copy] }
+        Self {
+            fallbacks: vec![LinkMode::Symlink, LinkMode::Copy],
+        }
     }
 }
 
@@ -58,8 +58,12 @@ impl FsLinker {
 
     fn candidates(&self, requested: LinkMode) -> Vec<LinkMode> {
         let mut v = vec![requested];
-        let mut rest: Vec<LinkMode> =
-            self.fallbacks.iter().copied().filter(|m| rank(*m) > rank(requested)).collect();
+        let mut rest: Vec<LinkMode> = self
+            .fallbacks
+            .iter()
+            .copied()
+            .filter(|m| rank(*m) > rank(requested))
+            .collect();
         rest.sort_by_key(|m| rank(*m));
         rest.dedup();
         v.extend(rest);
@@ -78,7 +82,10 @@ impl Linker for FsLinker {
         let env_root = absolute(&env.0)?;
         let art_root = absolute(&art.root)?;
         if !env_root.is_dir() {
-            return Err(LinkError(format!("environment root is not a directory: {}", env_root.display())));
+            return Err(LinkError(format!(
+                "environment root is not a directory: {}",
+                env_root.display()
+            )));
         }
         // Validate everything up front, before touching the filesystem.
         for a in &m.actions {
@@ -112,7 +119,11 @@ impl Linker for FsLinker {
                 return Err(e);
             }
         }
-        Ok(LinkOutcome { mode: ap.mode.unwrap_or(requested), files: ap.files, dirs: ap.new_dirs })
+        Ok(LinkOutcome {
+            mode: ap.mode.unwrap_or(requested),
+            files: ap.files,
+            dirs: ap.new_dirs,
+        })
     }
 
     fn remove(&self, env: &EnvRoot, o: &LinkOutcome) -> Result<(), LinkError> {
@@ -161,7 +172,11 @@ impl Applier<'_> {
         match a {
             FileAction::Link { from, to } => self.link(from, to),
             FileAction::Copy { from, to } => self.copy(from, to),
-            FileAction::Write { to, contents, executable } => self.write(to, contents, *executable),
+            FileAction::Write {
+                to,
+                contents,
+                executable,
+            } => self.write(to, contents, *executable),
         }
     }
 
@@ -187,7 +202,10 @@ impl Applier<'_> {
             cur_rel.push(c);
             match fs::symlink_metadata(&cur) {
                 Ok(md) if md.file_type().is_symlink() => {
-                    return Err(LinkError(format!("refusing to write through symlink: {}", cur.display())))
+                    return Err(LinkError(format!(
+                        "refusing to write through symlink: {}",
+                        cur.display()
+                    )))
                 }
                 Ok(md) if md.is_dir() => {}
                 Ok(_) => return Err(LinkError(format!("not a directory: {}", cur.display()))),
@@ -308,7 +326,9 @@ fn copy_atomic(src: &Path, dst: &Path, src_md: &fs::Metadata) -> io::Result<()> 
 
 fn identical(mode: LinkMode, src: &Path, dst: &Path, src_md: &fs::Metadata, dst_md: &fs::Metadata) -> bool {
     match mode {
-        LinkMode::Hardlink => dst_md.file_type().is_file() && dst_md.dev() == src_md.dev() && dst_md.ino() == src_md.ino(),
+        LinkMode::Hardlink => {
+            dst_md.file_type().is_file() && dst_md.dev() == src_md.dev() && dst_md.ino() == src_md.ino()
+        }
         LinkMode::Symlink => dst_md.file_type().is_symlink() && fs::read_link(dst).map(|t| t == src).unwrap_or(false),
         LinkMode::Copy => {
             dst_md.file_type().is_file()

@@ -1,0 +1,21 @@
+[package]
+name = "cairn-engine"
+description = "Orchestration for cairn: init, serve and sync across ecosystems, store, linker and registry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cairn-core = { path = "../cairn-core" }
+cairn-store = { path = "../cairn-store" }
+cairn-link = { path = "../cairn-link" }
+cairn-registry = { path = "../cairn-registry" }
+cairn-python = { path = "../cairn-python" }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

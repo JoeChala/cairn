@@ -12,7 +12,8 @@ path = "src/main.rs"
 
 [dependencies]
 cairn-core = { path = "../cairn-core" }
-cairn-store = { path = "../cairn-store" }
+cairn-engine = { path = "../cairn-engine" }
+clap = { version = "4", features = ["derive"] }
 
 [lints]
 workspace = true

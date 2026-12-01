@@ -1,0 +1,251 @@
+//! End-to-end tests against the real `uv` and PyPI.
+//!
+//! They need the network (and a `python3` on PATH), so they are ignored by default:
+//!
+//! ```text
+//! cargo test -p cairn-engine --test e2e -- --ignored
+//! ```
+//!
+//! Each test uses its own CAIRN_HOME-equivalent (`Paths`) so nothing touches the real store.
+
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use cairn_core::ResolveError;
+use cairn_engine::{Engine, EngineError, Options, Paths, Silent};
+use cairn_store::force_remove_all;
+
+static N: AtomicU64 = AtomicU64::new(0);
+
+struct Rig {
+    root: PathBuf,
+    engine: Engine,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "cairn-e2e-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(root.join("projects")).unwrap();
+        let engine = Engine::open_default(&Paths {
+            home: root.join("home"),
+        })
+        .unwrap();
+        Self { root, engine }
+    }
+    fn project(&self, name: &str) -> PathBuf {
+        let p = self.root.join("projects").join(name);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+    fn opts(&self) -> Options {
+        // The system python3 keeps the tests from downloading a managed interpreter.
+        Options {
+            python: Some("python3".into()),
+            ..Options::default()
+        }
+    }
+    fn serve(&self, dir: &Path, specs: &[&str]) -> Result<cairn_engine::Report, EngineError> {
+        let specs: Vec<String> = specs.iter().map(|s| s.to_string()).collect();
+        self.engine.serve(dir, &specs, &self.opts(), &Silent)
+    }
+    fn init(&self, dir: &Path) -> Result<cairn_engine::Report, EngineError> {
+        self.engine.init(dir, &self.opts(), &Silent)
+    }
+}
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let _ = force_remove_all(&self.root);
+    }
+}
+
+fn python(dir: &Path, code: &str) -> String {
+    let out = Command::new(dir.join(".venv/bin/python"))
+        .args(["-c", code])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "python failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+#[ignore = "needs uv and network"]
+fn serve_builds_a_working_venv_from_nothing() {
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    let r = rig.serve(&dir, &["six"]).unwrap();
+
+    assert!(r.manifest_created && r.env_created);
+    assert!(dir.join("pyproject.toml").is_file() && dir.join("uv.lock").is_file());
+    assert!(fs::read_to_string(dir.join("pyproject.toml")).unwrap().contains("six"));
+    assert!(!python(&dir, "import six; print(six.__version__)").is_empty());
+
+    // The imported file is a hardlink into the store.
+    let file = python(&dir, "import six; print(six.__file__)");
+    assert_eq!(fs::metadata(&file).unwrap().nlink(), 2, "store + venv");
+}
+
+#[test]
+#[ignore = "needs uv and network"]
+fn console_scripts_are_generated_for_this_venv_and_binary_wheels_get_an_interpreter_variant() {
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    rig.serve(&dir, &["charset-normalizer"]).unwrap();
+
+    let script = fs::read_to_string(dir.join(".venv/bin/normalizer")).unwrap();
+    assert!(
+        script.starts_with(&format!("#!{}", dir.join(".venv/bin/python").display())),
+        "{script}"
+    );
+    let out = Command::new(dir.join(".venv/bin/normalizer"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let variants: Vec<String> = rig
+        .engine
+        .store()
+        .keys()
+        .unwrap()
+        .into_iter()
+        .filter(|k| k.name.as_str() == "charset-normalizer")
+        .map(|k| k.variant.0)
+        .collect();
+    assert_eq!(variants.len(), 1);
+    assert!(
+        variants[0].starts_with("cp"),
+        "binary wheel => interpreter-specific variant, got {}",
+        variants[0]
+    );
+}
+
+#[test]
+#[ignore = "needs uv and network"]
+fn a_second_project_downloads_nothing_even_offline() {
+    let rig = Rig::new();
+    rig.serve(&rig.project("one"), &["six"]).unwrap();
+
+    let two = rig.project("two");
+    let opts = Options {
+        offline: true,
+        ..rig.opts()
+    };
+    let r = rig.engine.serve(&two, &["six".into()], &opts, &Silent).unwrap();
+    assert_eq!((r.fetched, r.linked), (0, 1));
+    assert_eq!(
+        rig.engine
+            .store()
+            .keys()
+            .unwrap()
+            .iter()
+            .filter(|k| k.name.as_str() == "six")
+            .count(),
+        1,
+        "one copy"
+    );
+    assert_eq!(rig.engine.registry().projects().unwrap().len(), 2);
+    assert!(!python(&two, "import six; print(six.__file__)").is_empty());
+}
+
+#[test]
+#[ignore = "needs uv and network"]
+fn init_works_from_a_hand_written_pyproject_and_follows_version_changes() {
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    let write = |spec: &str| {
+        fs::write(
+            dir.join("pyproject.toml"),
+            format!("[project]\nname = \"app\"\nversion = \"0.1.0\"\nrequires-python = \">=3.9\"\ndependencies = [\"{spec}\"]\n"),
+        )
+        .unwrap();
+    };
+
+    write("six==1.16.0");
+    let first = rig.init(&dir).unwrap();
+    assert!(!first.manifest_created && first.env_created);
+    assert_eq!(python(&dir, "import six; print(six.__version__)"), "1.16.0");
+
+    write("six==1.17.0");
+    let second = rig.init(&dir).unwrap();
+    assert_eq!((second.unlinked, second.fetched, second.linked), (1, 1, 1));
+    assert_eq!(python(&dir, "import six; print(six.__version__)"), "1.17.0");
+
+    // Both versions stay in the store; the registry says this project uses only the new one.
+    let versions: Vec<String> = rig
+        .engine
+        .store()
+        .keys()
+        .unwrap()
+        .into_iter()
+        .filter(|k| k.name.as_str() == "six")
+        .map(|k| k.version)
+        .collect();
+    assert_eq!(versions, ["1.16.0", "1.17.0"]);
+    let used = rig.engine.registry().referenced_keys(&second.project_id).unwrap();
+    assert_eq!(used.len(), 1);
+    assert_eq!(used.iter().next().unwrap().version, "1.17.0");
+}
+
+#[test]
+#[ignore = "needs uv and network"]
+fn a_missing_package_is_reported_as_missing_and_leaves_nothing_behind() {
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    let err = rig.serve(&dir, &["definitely-not-a-real-package-xyz"]).unwrap_err();
+    match err {
+        EngineError::Resolve(ResolveError::NoCompatibleArtifact { ref name, .. }) => {
+            assert_eq!(name.as_str(), "definitely-not-a-real-package-xyz")
+        }
+        other => panic!("expected NoCompatibleArtifact, got {other}"),
+    }
+    assert_eq!(
+        fs::read_dir(&dir).unwrap().count(),
+        0,
+        "the project we started was rolled back"
+    );
+}
+
+#[test]
+#[ignore = "needs uv and network"]
+fn contradictory_requirements_are_reported_as_a_conflict_and_the_manifest_is_untouched() {
+    // `uv add a==1 a==2` merges the two (last wins), so a real conflict has to come from the
+    // manifest itself.
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    let manifest = "[project]\nname = \"app\"\nversion = \"0.1.0\"\nrequires-python = \">=3.9\"\ndependencies = [\"six==1.16.0\", \"six==1.17.0\"]\n";
+    fs::write(dir.join("pyproject.toml"), manifest).unwrap();
+
+    let err = rig.init(&dir).unwrap_err();
+    assert!(
+        matches!(err, EngineError::Resolve(ResolveError::Conflict(_))),
+        "got: {err}"
+    );
+    assert!(
+        err.to_string().contains("unsatisfiable"),
+        "the explanation from uv is passed through: {err}"
+    );
+    assert_eq!(fs::read_to_string(dir.join("pyproject.toml")).unwrap(), manifest);
+    assert!(rig.engine.store().keys().unwrap().is_empty(), "nothing was installed");
+}
+
+#[test]
+#[ignore = "needs uv and network"]
+fn serving_the_same_package_twice_with_different_pins_replaces_the_pin() {
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    rig.serve(&dir, &["six==1.16.0"]).unwrap();
+    assert_eq!(python(&dir, "import six; print(six.__version__)"), "1.16.0");
+    rig.serve(&dir, &["six==1.17.0"]).unwrap();
+    assert_eq!(python(&dir, "import six; print(six.__version__)"), "1.17.0");
+}

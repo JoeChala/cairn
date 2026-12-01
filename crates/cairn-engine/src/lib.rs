@@ -1,0 +1,460 @@
+//! The engine turns "what the user asked for" into the reconcile loop:
+//!
+//! ```text
+//! manifest -> resolve -> LockSet --plan--> [Unlink*, (Fetch, Link)*] --execute--> env + registry
+//! ```
+//!
+//! It knows nothing about any one language; everything language-specific arrives through
+//! [`cairn_core::Ecosystem`]. It is also where the cross-cutting safety rules live:
+//! a per-project lock, a shared store lock held until the registry is updated (so GC can never
+//! run in the gap), a receipt saved after every step, and the registry updated even on failure.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use cairn_core::{
+    plan, EcoError, Ecosystem, EnvOpts, EnvRoot, FetchError, LinkError, LinkMode, Linker, ManifestRef, ProjectId,
+    ProjectOpts, ProjectRecord, Registry, RegistryError, ResolveError, ResolveHints, Step, Store, StoreError, StoreKey,
+};
+use cairn_link::receipt::Receipt;
+use cairn_link::FsLinker;
+use cairn_python::PythonEcosystem;
+use cairn_registry::SqliteRegistry;
+use cairn_store::FsStore;
+
+pub const ENV_DIR: &str = ".venv";
+
+// ───────────── configuration ─────────────
+
+/// Where cairn keeps its data: `$CAIRN_HOME`, else `$XDG_DATA_HOME/cairn`, else `~/.local/share/cairn`.
+/// This is *data*, not cache: deleting it breaks every project that links into it.
+#[derive(Clone, Debug)]
+pub struct Paths {
+    pub home: PathBuf,
+}
+
+impl Paths {
+    pub fn from_env() -> Result<Self, EngineError> {
+        let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let home = var("CAIRN_HOME")
+            .or_else(|| var("XDG_DATA_HOME").map(|p| p.join("cairn")))
+            .or_else(|| var("HOME").map(|p| p.join(".local/share/cairn")))
+            .ok_or_else(|| EngineError::Io("cannot locate a data directory: set CAIRN_HOME".into()))?;
+        Ok(Self { home })
+    }
+    pub fn store_dir(&self) -> PathBuf {
+        self.home.join("store")
+    }
+    pub fn registry_path(&self) -> PathBuf {
+        self.home.join("registry.db")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// Force an ecosystem ("python"); otherwise it is detected from the manifest.
+    pub lang: Option<String>,
+    /// Interpreter request passed through to the ecosystem (Python: `--python`).
+    pub python: Option<String>,
+    pub link_mode: LinkMode,
+    pub offline: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            lang: None,
+            python: None,
+            link_mode: LinkMode::Hardlink,
+            offline: false,
+        }
+    }
+}
+
+// ───────────── progress and results ─────────────
+
+pub enum Event<'a> {
+    CreatedManifest(&'a Path),
+    Adding(&'a [String]),
+    CreatedEnv(&'a Path),
+    Resolving,
+    Unlinking { name: &'a str, version: &'a str },
+    Fetching { name: &'a str, version: &'a str },
+    Linking { name: &'a str, version: &'a str },
+}
+
+pub trait Reporter {
+    fn event(&self, e: Event<'_>);
+}
+
+pub struct Silent;
+impl Reporter for Silent {
+    fn event(&self, _: Event<'_>) {}
+}
+
+#[derive(Debug, Clone)]
+pub struct Report {
+    pub project_id: ProjectId,
+    pub env: EnvRoot,
+    pub manifest_created: bool,
+    pub env_created: bool,
+    /// Packages the env should contain after this run.
+    pub total: usize,
+    /// Downloaded into the store during this run.
+    pub fetched: usize,
+    /// Linked into the env (fetched or already in the store).
+    pub linked: usize,
+    pub unlinked: usize,
+    /// Link modes actually used (differs from the request after a fallback).
+    pub modes: Vec<LinkMode>,
+}
+
+// ───────────── errors ─────────────
+
+#[derive(Debug)]
+pub enum EngineError {
+    NoManifest(PathBuf),
+    NothingToServe,
+    UnsupportedLanguage(String),
+    NotAnEnvironment(PathBuf),
+    Busy(PathBuf),
+    Eco(EcoError),
+    Resolve(ResolveError),
+    Fetch(FetchError),
+    Store(StoreError),
+    Link(LinkError),
+    Registry(RegistryError),
+    Io(String),
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoManifest(d) => write!(
+                f,
+                "no pyproject.toml in {}; run `cairn serve <packages>` to start a project",
+                d.display()
+            ),
+            Self::NothingToServe => write!(
+                f,
+                "nothing to serve: name at least one package, or run in a directory that has a pyproject.toml"
+            ),
+            Self::UnsupportedLanguage(l) => write!(f, "language `{l}` is not supported yet (only python)"),
+            Self::NotAnEnvironment(p) => write!(
+                f,
+                "{} exists but is not a virtualenv; move it away or remove it",
+                p.display()
+            ),
+            Self::Busy(p) => write!(
+                f,
+                "another cairn is already working on this project (lock: {})",
+                p.display()
+            ),
+            Self::Eco(e) => write!(f, "{}", e.0),
+            Self::Resolve(e) => match e {
+                ResolveError::Conflict(c) => write!(f, "the requirements conflict:\n{}", c.explanation),
+                ResolveError::NoCompatibleArtifact { name, detail } => {
+                    write!(f, "no installable release of `{}` was found:\n{detail}", name.as_str())
+                }
+                ResolveError::BuildFailed { name, log } => write!(f, "building `{}` failed:\n{log}", name.as_str()),
+                ResolveError::Network(m) => write!(
+                    f,
+                    "network problem (try --offline if everything is already cached):\n{m}"
+                ),
+                ResolveError::Tool(m) => write!(f, "{m}"),
+            },
+            Self::Fetch(e) => write!(f, "{}", e.0),
+            Self::Store(e) => write!(f, "store: {}", e.0),
+            Self::Link(e) => write!(f, "link: {}", e.0),
+            Self::Registry(e) => write!(f, "registry: {}", e.0),
+            Self::Io(m) => write!(f, "{m}"),
+        }
+    }
+}
+impl std::error::Error for EngineError {}
+
+macro_rules! from_err {
+    ($($t:ty => $v:ident),*) => { $(impl From<$t> for EngineError { fn from(e: $t) -> Self { Self::$v(e) } })* };
+}
+from_err!(EcoError => Eco, ResolveError => Resolve, FetchError => Fetch, StoreError => Store, LinkError => Link, RegistryError => Registry);
+
+// ───────────── the engine ─────────────
+
+pub struct Engine {
+    ecosystems: Vec<Box<dyn Ecosystem>>,
+    store: Box<dyn Store>,
+    linker: Box<dyn Linker>,
+    registry: Box<dyn Registry>,
+}
+
+impl Engine {
+    pub fn new(
+        ecosystems: Vec<Box<dyn Ecosystem>>,
+        store: Box<dyn Store>,
+        linker: Box<dyn Linker>,
+        registry: Box<dyn Registry>,
+    ) -> Self {
+        Self {
+            ecosystems,
+            store,
+            linker,
+            registry,
+        }
+    }
+
+    /// The real thing: filesystem store, hardlink-first linker, SQLite registry, Python via uv.
+    pub fn open_default(paths: &Paths) -> Result<Self, EngineError> {
+        fs::create_dir_all(&paths.home)
+            .map_err(|e| EngineError::Io(format!("create {}: {e}", paths.home.display())))?;
+        Ok(Self::new(
+            vec![Box::new(PythonEcosystem::default())],
+            Box::new(FsStore::open(paths.store_dir())?),
+            Box::new(FsLinker::default()),
+            Box::new(SqliteRegistry::open(paths.registry_path())?),
+        ))
+    }
+
+    pub fn registry(&self) -> &dyn Registry {
+        self.registry.as_ref()
+    }
+    pub fn store(&self) -> &dyn Store {
+        self.store.as_ref()
+    }
+
+    /// `cairn init`: set up the environment for an existing manifest.
+    pub fn init(&self, dir: &Path, opts: &Options, rep: &dyn Reporter) -> Result<Report, EngineError> {
+        let dir = abs(dir)?;
+        let eco = self.ecosystem_for(&dir, opts.lang.as_deref())?;
+        let manifest = eco.detect(&dir).ok_or_else(|| EngineError::NoManifest(dir.clone()))?;
+        self.sync(&dir, eco, &manifest, false, opts, rep)
+    }
+
+    /// `cairn serve <specs>`: create the manifest if there is none, add the packages, then sync.
+    /// With no specs it behaves like `init`, and fails if there is no manifest.
+    pub fn serve(
+        &self,
+        dir: &Path,
+        specs: &[String],
+        opts: &Options,
+        rep: &dyn Reporter,
+    ) -> Result<Report, EngineError> {
+        let dir = abs(dir)?;
+        let eco = self.ecosystem_for(&dir, opts.lang.as_deref())?;
+        let popts = ProjectOpts {
+            interpreter: opts.python.clone(),
+            offline: opts.offline,
+        };
+
+        let (manifest, created) = match eco.detect(&dir) {
+            Some(m) => (m, false),
+            None if specs.is_empty() => return Err(EngineError::NothingToServe),
+            None => {
+                let m = eco.editor().create(&dir, &popts)?;
+                rep.event(Event::CreatedManifest(&m.path));
+                (m, true)
+            }
+        };
+
+        if !specs.is_empty() {
+            rep.event(Event::Adding(specs));
+            if let Err(e) = eco.editor().add(&manifest, specs, &popts) {
+                if created {
+                    // Do not leave a half-made project behind after a failed first `serve`.
+                    let _ = fs::remove_file(&manifest.path);
+                    let _ = fs::remove_file(dir.join("uv.lock"));
+                }
+                return Err(e.into());
+            }
+        }
+        self.sync(&dir, eco, &manifest, created, opts, rep)
+    }
+
+    fn ecosystem_for(&self, dir: &Path, lang: Option<&str>) -> Result<&dyn Ecosystem, EngineError> {
+        if let Some(l) = lang {
+            return self
+                .ecosystems
+                .iter()
+                .find(|e| e.id().as_str() == l)
+                .map(|e| e.as_ref())
+                .ok_or_else(|| EngineError::UnsupportedLanguage(l.to_string()));
+        }
+        self.ecosystems
+            .iter()
+            .find(|e| e.detect(dir).is_some())
+            .or_else(|| self.ecosystems.first())
+            .map(|e| e.as_ref())
+            .ok_or_else(|| EngineError::UnsupportedLanguage("(none registered)".into()))
+    }
+
+    fn sync(
+        &self,
+        dir: &Path,
+        eco: &dyn Ecosystem,
+        manifest: &ManifestRef,
+        manifest_created: bool,
+        opts: &Options,
+        rep: &dyn Reporter,
+    ) -> Result<Report, EngineError> {
+        let env = EnvRoot(dir.join(ENV_DIR));
+
+        // 1. The environment itself. Never clobber a directory that is not a venv.
+        let mut env_created = false;
+        if !env.0.join("pyvenv.cfg").is_file() {
+            if env.0.exists() && fs::read_dir(&env.0).map(|mut d| d.next().is_some()).unwrap_or(true) {
+                return Err(EngineError::NotAnEnvironment(env.0.clone()));
+            }
+            eco.env().create(
+                &env,
+                &EnvOpts {
+                    interpreter: opts.python.clone(),
+                },
+            )?;
+            rep.event(Event::CreatedEnv(&env.0));
+            env_created = true;
+        }
+
+        // 2. One cairn per project at a time.
+        let _project_lock = lock_project(&env)?;
+
+        // 3. Identity: the id lives in the receipt, so it follows the project if the folder moves.
+        let mut receipt = Receipt::load(&env)?;
+        let id = receipt
+            .project_id
+            .clone()
+            .unwrap_or_else(|| ProjectId(uuid::Uuid::new_v4().to_string()));
+        receipt.project_id = Some(id.clone());
+        receipt.save(&env)?;
+
+        // 4. Resolve.
+        rep.event(Event::Resolving);
+        let requirements = eco.read_requirements(manifest)?;
+        let desired = eco.resolver().resolve(
+            &requirements,
+            &ResolveHints {
+                prefer_locked: None,
+                offline: opts.offline,
+                env: Some(env.clone()),
+            },
+        )?;
+
+        // 5. Plan. Validation is what makes the plan executable.
+        let installed = receipt.installed();
+        let plan = plan(&desired, &installed, &|k| self.store.get(k).is_some()).validate(eco, &desired)?;
+
+        // 6. Execute under the shared store lock, held until the registry is updated: GC takes
+        //    the exclusive lock, so it can never observe links the registry does not know about.
+        let shared = self.store.lock_shared()?;
+        let mut report = Report {
+            project_id: id.clone(),
+            env: env.clone(),
+            manifest_created,
+            env_created,
+            total: desired.0.len(),
+            fetched: 0,
+            linked: 0,
+            unlinked: 0,
+            modes: Vec::new(),
+        };
+
+        let run = (|| -> Result<(), EngineError> {
+            for step in &plan.steps {
+                match step {
+                    Step::Unlink(key) => {
+                        rep.event(Event::Unlinking {
+                            name: key.name.as_str(),
+                            version: &key.version,
+                        });
+                        if let Some(outcome) = receipt.take(key) {
+                            self.linker.remove(&env, &outcome)?;
+                        }
+                        receipt.save(&env)?;
+                        report.unlinked += 1;
+                    }
+                    Step::Fetch(pkg) => {
+                        rep.event(Event::Fetching {
+                            name: pkg.key.name.as_str(),
+                            version: &pkg.key.version,
+                        });
+                        let staging = self.store.stage(&pkg.key, &shared)?;
+                        eco.fetcher().fetch(pkg, &env, &staging.path)?;
+                        self.store.commit(staging, &shared)?; // a failed fetch drops `staging`: nothing is left behind
+                        report.fetched += 1;
+                    }
+                    Step::Link(key) => {
+                        rep.event(Event::Linking {
+                            name: key.name.as_str(),
+                            version: &key.version,
+                        });
+                        let art = self.store.get(key).ok_or_else(|| {
+                            EngineError::Store(StoreError(format!(
+                                "{} {} vanished from the store",
+                                key.name.as_str(),
+                                key.version
+                            )))
+                        })?;
+                        let materialization = eco.env().materialize(&env, &art)?;
+                        let outcome = self.linker.apply(&art, &env, &materialization, opts.link_mode)?;
+                        if !report.modes.contains(&outcome.mode) {
+                            report.modes.push(outcome.mode);
+                        }
+                        receipt.record(key.clone(), outcome);
+                        receipt.save(&env)?; // progress survives a crash
+                        report.linked += 1;
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        // 7. Registry: always reflect what is *actually* linked, even if a step failed.
+        let registered = self.record(&id, eco, dir, &env, &receipt.installed());
+        drop(shared);
+        run?;
+        registered?;
+        Ok(report)
+    }
+
+    fn record(
+        &self,
+        id: &ProjectId,
+        eco: &dyn Ecosystem,
+        dir: &Path,
+        env: &EnvRoot,
+        keys: &BTreeSet<StoreKey>,
+    ) -> Result<(), EngineError> {
+        self.registry.upsert_project(&ProjectRecord {
+            id: id.clone(),
+            eco: eco.id(),
+            project_dir: dir.to_path_buf(),
+            env: env.clone(),
+            last_seen: SystemTime::now(),
+        })?;
+        self.registry.set_env_contents(id, keys)?;
+        Ok(())
+    }
+}
+
+fn abs(p: &Path) -> Result<PathBuf, EngineError> {
+    std::path::absolute(p).map_err(|e| EngineError::Io(format!("resolve {}: {e}", p.display())))
+}
+
+/// Advisory lock released when the returned file is dropped.
+fn lock_project(env: &EnvRoot) -> Result<File, EngineError> {
+    let dir = env.0.join(".cairn");
+    fs::create_dir_all(&dir).map_err(|e| EngineError::Io(format!("create {}: {e}", dir.display())))?;
+    let path = dir.join("lock");
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| EngineError::Io(format!("open {}: {e}", path.display())))?;
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(fs::TryLockError::WouldBlock) => Err(EngineError::Busy(path)),
+        Err(fs::TryLockError::Error(e)) => Err(EngineError::Io(format!("lock {}: {e}", path.display()))),
+    }
+}

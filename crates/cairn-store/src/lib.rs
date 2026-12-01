@@ -20,8 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cairn_core::{
-    EcosystemId, ExclusiveLock, PackageName, SharedLock, Staging, Store, StoreError, StoreKey,
-    StoredArtifact, Variant,
+    EcosystemId, ExclusiveLock, PackageName, SharedLock, Staging, Store, StoreError, StoreKey, StoredArtifact, Variant,
 };
 
 const STAGING_DIR: &str = ".staging";
@@ -59,7 +58,12 @@ impl FsStore {
     /// Maps a key to its directory, rejecting anything that could escape the store
     /// or collide with internal directories.
     fn entry_path(&self, key: &StoreKey) -> Result<PathBuf, StoreError> {
-        let parts = [key.eco.as_str(), key.name.as_str(), key.version.as_str(), key.variant.0.as_str()];
+        let parts = [
+            key.eco.as_str(),
+            key.name.as_str(),
+            key.version.as_str(),
+            key.variant.0.as_str(),
+        ];
         let mut p = self.root.clone();
         for part in parts {
             check_component(part)?;
@@ -72,7 +76,8 @@ impl FsStore {
 impl Store for FsStore {
     fn lock_shared(&self) -> Result<SharedLock, StoreError> {
         let f = self.lock_handle()?;
-        f.lock_shared().map_err(|e| io_err("acquire shared lock", &self.root, e))?;
+        f.lock_shared()
+            .map_err(|e| io_err("acquire shared lock", &self.root, e))?;
         Ok(SharedLock::new(f)) // lock released when the File is dropped
     }
 
@@ -109,7 +114,10 @@ impl Store for FsStore {
 
     fn stage(&self, key: &StoreKey, _l: &SharedLock) -> Result<Staging, StoreError> {
         self.entry_path(key)?; // validate early, before any fetching work happens
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let unique = format!(
             "{}-{}-{}",
             std::process::id(),
@@ -135,7 +143,10 @@ impl Store for FsStore {
         match fs::rename(&s.path, &dest) {
             Ok(()) => {
                 set_mode(&dest, |m| m & !0o222)?;
-                Ok(StoredArtifact { key: s.key.clone(), root: dest })
+                Ok(StoredArtifact {
+                    key: s.key.clone(),
+                    root: dest,
+                })
             }
             Err(e) => {
                 // Lost a race with another writer of the same key: that is fine.

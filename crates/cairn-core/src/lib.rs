@@ -8,16 +8,24 @@ use std::time::{Duration, SystemTime};
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EcosystemId(String);
 impl EcosystemId {
-    pub fn new(s: impl Into<String>) -> Self { Self(s.into()) }
-    pub fn as_str(&self) -> &str { &self.0 }
+    pub fn new(s: impl Into<String>) -> Self {
+        Self(s.into())
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// Already normalised by the owning ecosystem (PEP 503 for Python).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PackageName(String);
 impl PackageName {
-    pub fn from_normalized(s: String) -> Self { Self(s) }
-    pub fn as_str(&self) -> &str { &self.0 }
+    pub fn from_normalized(s: String) -> Self {
+        Self(s)
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// ABI/platform discriminator, opaque to the core: "py3-none-any", "cp312-cp312-manylinux_2_28_x86_64".
@@ -39,28 +47,50 @@ pub struct ProjectId(pub String); // UUID, also written to <env>/.cairn/id
 pub struct EnvRoot(pub PathBuf);
 
 #[derive(Clone, Debug)]
-pub struct Requirement { pub name: PackageName, pub spec: String /* opaque, e.g. ">=2,<3" */ }
+pub struct Requirement {
+    pub name: PackageName,
+    pub spec: String, /* opaque, e.g. ">=2,<3" */
+}
 #[derive(Clone, Debug)]
-pub struct ManifestRef { pub eco: EcosystemId, pub path: PathBuf }
+pub struct ManifestRef {
+    pub eco: EcosystemId,
+    pub path: PathBuf,
+}
 #[derive(Clone, Debug)]
-pub struct Requirements { pub manifest: ManifestRef, pub direct: Vec<Requirement> }
+pub struct Requirements {
+    pub manifest: ManifestRef,
+    pub direct: Vec<Requirement>,
+}
 
 #[derive(Clone, Debug)]
-pub struct LockedPackage { pub key: StoreKey, pub url: String, pub sha256: Option<String> }
+/// One pinned package. `hashes` are the accepted sha256 digests of every artifact the ecosystem
+/// might install for it; the fetcher must refuse anything that matches none of them.
+pub struct LockedPackage {
+    pub key: StoreKey,
+    pub hashes: Vec<String>,
+}
 /// The fully pinned result of resolution. Keyed by StoreKey so Cargo can hold 2 versions of a crate;
 /// Python's "one version per name" rule is enforced by Ecosystem::validate, not by the type.
 #[derive(Clone, Debug, Default)]
 pub struct LockSet(pub BTreeMap<StoreKey, LockedPackage>);
 
 // ───────────── errors ─────────────
-#[derive(Debug)] pub struct EcoError(pub String);
-#[derive(Debug)] pub struct FetchError(pub String);
-#[derive(Debug)] pub struct StoreError(pub String);
-#[derive(Debug)] pub struct LinkError(pub String);
-#[derive(Debug)] pub struct RegistryError(pub String);
+#[derive(Debug)]
+pub struct EcoError(pub String);
+#[derive(Debug)]
+pub struct FetchError(pub String);
+#[derive(Debug)]
+pub struct StoreError(pub String);
+#[derive(Debug)]
+pub struct LinkError(pub String);
+#[derive(Debug)]
+pub struct RegistryError(pub String);
 
 #[derive(Debug)]
-pub struct Conflict { pub involved: Vec<Requirement>, pub explanation: String }
+pub struct Conflict {
+    pub involved: Vec<Requirement>,
+    pub explanation: String,
+}
 #[derive(Debug)]
 pub enum ResolveError {
     Conflict(Conflict),
@@ -83,32 +113,72 @@ pub trait Ecosystem: Send + Sync {
     fn resolver(&self) -> &dyn Resolver;
     fn fetcher(&self) -> &dyn Fetcher;
     fn env(&self) -> &dyn EnvLayout;
+    fn editor(&self) -> &dyn ManifestEditor;
 }
 
-pub struct ResolveHints { pub prefer_locked: Option<LockSet>, pub offline: bool }
+pub struct ResolveHints {
+    pub prefer_locked: Option<LockSet>,
+    pub offline: bool,
+    /// The environment the result will be installed into (Python: selects the interpreter and ABI).
+    pub env: Option<EnvRoot>,
+}
 pub trait Resolver: Send + Sync {
     fn resolve(&self, req: &Requirements, hints: &ResolveHints) -> Result<LockSet, ResolveError>;
 }
 
 pub trait Fetcher: Send + Sync {
     /// Populate `staging` (an empty dir owned by the Store) with the package's files.
-    fn fetch(&self, pkg: &LockedPackage, staging: &Path) -> Result<(), FetchError>;
+    /// `env` identifies the target environment (Python: which interpreter/ABI to fetch for).
+    fn fetch(&self, pkg: &LockedPackage, env: &EnvRoot, staging: &Path) -> Result<(), FetchError>;
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProjectOpts {
+    pub interpreter: Option<String>,
+    pub offline: bool,
+}
+
+/// Creating and editing the manifest (Python: delegated to `uv init` / `uv add`).
+pub trait ManifestEditor: Send + Sync {
+    /// Creates a minimal manifest in `dir`; fails if one already exists.
+    fn create(&self, dir: &Path, opts: &ProjectOpts) -> Result<ManifestRef, EcoError>;
+    /// Adds requirements and updates the lock. Does not install anything.
+    fn add(&self, m: &ManifestRef, specs: &[String], opts: &ProjectOpts) -> Result<(), ResolveError>;
 }
 
 // What to put where. The ecosystem *describes*, the core *executes* (pure policy vs. mechanics).
 #[derive(Clone, Debug)]
 pub enum FileAction {
-    Link  { from: PathBuf /* rel. artifact root */, to: PathBuf /* rel. env root */ },
-    Copy  { from: PathBuf, to: PathBuf },                       // dist-info/RECORD etc.
-    Write { to: PathBuf, contents: Vec<u8>, executable: bool }, // generated entry-point scripts
+    Link {
+        from: PathBuf, /* rel. artifact root */
+        to: PathBuf,   /* rel. env root */
+    },
+    Copy {
+        from: PathBuf,
+        to: PathBuf,
+    }, // dist-info/RECORD etc.
+    Write {
+        to: PathBuf,
+        contents: Vec<u8>,
+        executable: bool,
+    }, // generated entry-point scripts
 }
 #[derive(Clone, Debug)]
-pub struct Materialization { pub key: StoreKey, pub actions: Vec<FileAction> }
+pub struct Materialization {
+    pub key: StoreKey,
+    pub actions: Vec<FileAction>,
+}
 
 #[derive(Clone, Debug, Default)]
-pub struct EnvState { pub id: Option<ProjectId>, pub installed: BTreeSet<StoreKey>, pub dangling: Vec<PathBuf> }
+pub struct EnvState {
+    pub id: Option<ProjectId>,
+    pub installed: BTreeSet<StoreKey>,
+    pub dangling: Vec<PathBuf>,
+}
 
-pub struct EnvOpts { pub interpreter: Option<String> }
+pub struct EnvOpts {
+    pub interpreter: Option<String>,
+}
 pub trait EnvLayout: Send + Sync {
     fn create(&self, root: &EnvRoot, opts: &EnvOpts) -> Result<(), EcoError>; // python: `uv venv`
     fn materialize(&self, env: &EnvRoot, art: &StoredArtifact) -> Result<Materialization, EcoError>;
@@ -119,17 +189,43 @@ pub trait EnvLayout: Send + Sync {
 // ───────────── PORT 2: Store (immutable, content-addressed-ish) ─────────────
 /// Proof-of-lock tokens. They own an opaque guard (e.g. a locked file) and release it on drop.
 /// Only Store implementations are expected to mint them.
-pub struct SharedLock { _guard: Box<dyn std::any::Any + Send> }
-pub struct ExclusiveLock { _guard: Box<dyn std::any::Any + Send> }
-impl SharedLock { pub fn new(guard: impl std::any::Any + Send) -> Self { Self { _guard: Box::new(guard) } } }
-impl ExclusiveLock { pub fn new(guard: impl std::any::Any + Send) -> Self { Self { _guard: Box::new(guard) } } }
+pub struct SharedLock {
+    _guard: Box<dyn std::any::Any + Send>,
+}
+pub struct ExclusiveLock {
+    _guard: Box<dyn std::any::Any + Send>,
+}
+impl SharedLock {
+    pub fn new(guard: impl std::any::Any + Send) -> Self {
+        Self {
+            _guard: Box::new(guard),
+        }
+    }
+}
+impl ExclusiveLock {
+    pub fn new(guard: impl std::any::Any + Send) -> Self {
+        Self {
+            _guard: Box::new(guard),
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
-pub struct StoredArtifact { pub key: StoreKey, pub root: PathBuf }
+pub struct StoredArtifact {
+    pub key: StoreKey,
+    pub root: PathBuf,
+}
 
 /// RAII: dropped without `commit` => staging dir is deleted. Crash-safe by construction.
-pub struct Staging { pub key: StoreKey, pub path: PathBuf }
-impl Drop for Staging { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.path); } }
+pub struct Staging {
+    pub key: StoreKey,
+    pub path: PathBuf,
+}
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
 
 pub trait Store: Send + Sync {
     fn lock_shared(&self) -> Result<SharedLock, StoreError>;
@@ -150,7 +246,11 @@ pub trait Store: Send + Sync {
 
 // ───────────── PORT 3: Linker (mechanics) ─────────────
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LinkMode { Hardlink, Symlink, Copy }
+pub enum LinkMode {
+    Hardlink,
+    Symlink,
+    Copy,
+}
 /// What one `apply` actually did. Everything is relative to the env root so a project can move.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkOutcome {
@@ -166,16 +266,24 @@ pub struct LinkOutcome {
 pub trait Linker: Send + Sync {
     /// All-or-nothing: on error, everything this call created is rolled back.
     /// Idempotent: re-applying an identical materialization succeeds.
-    fn apply(&self, art: &StoredArtifact, env: &EnvRoot, m: &Materialization, mode: LinkMode)
-        -> Result<LinkOutcome, LinkError>;
+    fn apply(
+        &self,
+        art: &StoredArtifact,
+        env: &EnvRoot,
+        m: &Materialization,
+        mode: LinkMode,
+    ) -> Result<LinkOutcome, LinkError>;
     fn remove(&self, env: &EnvRoot, outcome: &LinkOutcome) -> Result<(), LinkError>;
 }
 
 // ───────────── PORT 4: Registry (derived index, rebuildable) ─────────────
 #[derive(Clone, Debug)]
 pub struct ProjectRecord {
-    pub id: ProjectId, pub eco: EcosystemId, pub project_dir: PathBuf,
-    pub env: EnvRoot, pub last_seen: SystemTime,
+    pub id: ProjectId,
+    pub eco: EcosystemId,
+    pub project_dir: PathBuf,
+    pub env: EnvRoot,
+    pub last_seen: SystemTime,
 }
 pub trait Registry: Send + Sync {
     fn upsert_project(&self, p: &ProjectRecord) -> Result<(), RegistryError>;
@@ -188,67 +296,119 @@ pub trait Registry: Send + Sync {
 
 // ───────────── Conflict policy (strategy + human-in-the-loop) ─────────────
 #[derive(Clone, Debug)]
-pub enum ManifestChange { Constrain(Requirement), Override(Requirement), Relax(PackageName) }
+pub enum ManifestChange {
+    Constrain(Requirement),
+    Override(Requirement),
+    Relax(PackageName),
+}
 #[derive(Clone, Debug)]
-pub struct Proposal { pub change: ManifestChange, pub reason: String }
+pub struct Proposal {
+    pub change: ManifestChange,
+    pub reason: String,
+}
 
 pub trait ConflictStrategy: Send + Sync {
     fn propose(&self, c: &Conflict, req: &Requirements) -> Vec<Proposal>;
 }
-pub enum Decision { Apply(usize), Abort }
+pub enum Decision {
+    Apply(usize),
+    Abort,
+}
 /// Interactive impl prompts; Auto impl picks the first proposal. Same orchestration code.
-pub trait Decider: Send + Sync { fn decide(&self, c: &Conflict, ps: &[Proposal]) -> Decision; }
-pub enum AuditEvent { ProposalApplied(Proposal), ProposalRejected(Proposal), GcRemoved(StoreKey) }
-pub trait AuditLog: Send + Sync { fn record(&self, e: &AuditEvent); }
+pub trait Decider: Send + Sync {
+    fn decide(&self, c: &Conflict, ps: &[Proposal]) -> Decision;
+}
+pub enum AuditEvent {
+    ProposalApplied(Proposal),
+    ProposalRejected(Proposal),
+    GcRemoved(StoreKey),
+}
+pub trait AuditLog: Send + Sync {
+    fn record(&self, e: &AuditEvent);
+}
 
 // ───────────── Pure planner with typestate ─────────────
 #[derive(Clone, Debug)]
-pub enum Step { Fetch(LockedPackage), Link(StoreKey), Unlink(StoreKey) }
-pub struct Draft; pub struct Validated;
-pub struct Plan<S> { pub steps: Vec<Step>, _s: PhantomData<S> }
+pub enum Step {
+    Fetch(LockedPackage),
+    Link(StoreKey),
+    Unlink(StoreKey),
+}
+pub struct Draft;
+pub struct Validated;
+pub struct Plan<S> {
+    pub steps: Vec<Step>,
+    _s: PhantomData<S>,
+}
 
 pub fn plan(desired: &LockSet, installed: &BTreeSet<StoreKey>, in_store: &dyn Fn(&StoreKey) -> bool) -> Plan<Draft> {
     let mut steps = Vec::new();
-    for (k, pkg) in &desired.0 {
-        if !in_store(k) { steps.push(Step::Fetch(pkg.clone())); }
-        if !installed.contains(k) { steps.push(Step::Link(k.clone())); }
+    // Unlink first: a new version of a package ships the same paths as the old one, so the
+    // old files must be gone before the new ones are linked.
+    for k in installed {
+        if !desired.0.contains_key(k) {
+            steps.push(Step::Unlink(k.clone()));
+        }
     }
-    for k in installed { if !desired.0.contains_key(k) { steps.push(Step::Unlink(k.clone())); } }
+    for (k, pkg) in &desired.0 {
+        if !in_store(k) {
+            steps.push(Step::Fetch(pkg.clone()));
+        }
+        if !installed.contains(k) {
+            steps.push(Step::Link(k.clone()));
+        }
+    }
     Plan { steps, _s: PhantomData }
 }
 impl Plan<Draft> {
     pub fn validate(self, eco: &dyn Ecosystem, desired: &LockSet) -> Result<Plan<Validated>, EcoError> {
         eco.validate(desired)?;
-        Ok(Plan { steps: self.steps, _s: PhantomData })
+        Ok(Plan {
+            steps: self.steps,
+            _s: PhantomData,
+        })
     }
 }
-/// The executor only accepts Plan<Validated>.
-pub fn execute(_p: &Plan<Validated>) { /* orchestration lives in cairn-engine */ }
+/// The executor only accepts `Plan<Validated>`.
+pub fn execute(_p: &Plan<Validated>) { /* orchestration lives in cairn-engine */
+}
 
 // ───────────── Pure GC planner ─────────────
-pub struct GcPolicy { pub project_ttl: Duration, pub entry_grace: Duration }
+pub struct GcPolicy {
+    pub project_ttl: Duration,
+    pub entry_grace: Duration,
+}
 pub trait FsProbe {
     fn project_alive(&self, p: &ProjectRecord) -> bool; // env dir + manifest exist, id file matches
     fn entry_age(&self, k: &StoreKey) -> Duration;
 }
 #[derive(Debug, Default)]
-pub struct GcPlan { pub dead_projects: Vec<ProjectId>, pub removable: Vec<StoreKey> }
+pub struct GcPlan {
+    pub dead_projects: Vec<ProjectId>,
+    pub removable: Vec<StoreKey>,
+}
 
 pub fn plan_gc(
     projects: &[ProjectRecord],
     refs_of: &dyn Fn(&ProjectId) -> BTreeSet<StoreKey>,
     all_keys: &[StoreKey],
     external_links: &dyn Fn(&StoreKey) -> Option<u64>,
-    probe: &dyn FsProbe, policy: &GcPolicy, now: SystemTime,
+    probe: &dyn FsProbe,
+    policy: &GcPolicy,
+    now: SystemTime,
 ) -> GcPlan {
     let mut plan = GcPlan::default();
     let mut live_refs = BTreeSet::new();
     for p in projects {
         let stale = now.duration_since(p.last_seen).unwrap_or_default() > policy.project_ttl;
-        if !probe.project_alive(p) && stale { plan.dead_projects.push(p.id.clone()); }
-        else { live_refs.extend(refs_of(&p.id)); }                      // mark
+        if !probe.project_alive(p) && stale {
+            plan.dead_projects.push(p.id.clone());
+        } else {
+            live_refs.extend(refs_of(&p.id));
+        } // mark
     }
-    for k in all_keys {                                                  // sweep
+    for k in all_keys {
+        // sweep
         let registry_unused = !live_refs.contains(k);
         let kernel_unused = matches!(external_links(k), None | Some(0)); // defence in depth
         if registry_unused && kernel_unused && probe.entry_age(k) > policy.entry_grace {
@@ -270,22 +430,33 @@ mod tests {
             variant: Variant("py3-none-any".into()),
         }
     }
-    fn locked(k: &StoreKey) -> LockedPackage { LockedPackage { key: k.clone(), url: String::new(), sha256: None } }
-    fn lockset(ks: &[StoreKey]) -> LockSet { LockSet(ks.iter().map(|k| (k.clone(), locked(k))).collect()) }
+    fn locked(k: &StoreKey) -> LockedPackage {
+        LockedPackage {
+            key: k.clone(),
+            hashes: vec![],
+        }
+    }
+    fn lockset(ks: &[StoreKey]) -> LockSet {
+        LockSet(ks.iter().map(|k| (k.clone(), locked(k))).collect())
+    }
 
     #[test]
-    fn plan_fetches_missing_links_new_and_unlinks_stale() {
+    fn plan_unlinks_stale_first_then_fetches_missing_and_links_new() {
         let (a, b, c) = (key("a", "1"), key("b", "1"), key("c", "1"));
         let desired = lockset(&[a.clone(), b.clone()]);
         let installed: BTreeSet<_> = [b.clone(), c.clone()].into();
         let in_store = |k: &StoreKey| *k == b || *k == c;
         let p = plan(&desired, &installed, &in_store);
-        let kinds: Vec<String> = p.steps.iter().map(|s| match s {
-            Step::Fetch(p) => format!("fetch {}", p.key.name.as_str()),
-            Step::Link(k) => format!("link {}", k.name.as_str()),
-            Step::Unlink(k) => format!("unlink {}", k.name.as_str()),
-        }).collect();
-        assert_eq!(kinds, ["fetch a", "link a", "unlink c"]);
+        let kinds: Vec<String> = p
+            .steps
+            .iter()
+            .map(|s| match s {
+                Step::Fetch(p) => format!("fetch {}", p.key.name.as_str()),
+                Step::Link(k) => format!("link {}", k.name.as_str()),
+                Step::Unlink(k) => format!("unlink {}", k.name.as_str()),
+            })
+            .collect();
+        assert_eq!(kinds, ["unlink c", "fetch a", "link a"]);
     }
 
     #[test]
@@ -296,19 +467,34 @@ mod tests {
         assert!(plan(&desired, &installed, &|_| true).steps.is_empty());
     }
 
-    struct Probe { alive: bool, age: Duration }
+    struct Probe {
+        alive: bool,
+        age: Duration,
+    }
     impl FsProbe for Probe {
-        fn project_alive(&self, _: &ProjectRecord) -> bool { self.alive }
-        fn entry_age(&self, _: &StoreKey) -> Duration { self.age }
+        fn project_alive(&self, _: &ProjectRecord) -> bool {
+            self.alive
+        }
+        fn entry_age(&self, _: &StoreKey) -> Duration {
+            self.age
+        }
     }
     fn project(id: &str, last_seen: SystemTime) -> ProjectRecord {
         ProjectRecord {
-            id: ProjectId(id.into()), eco: EcosystemId::new("python"),
-            project_dir: "/p".into(), env: EnvRoot("/p/.venv".into()), last_seen,
+            id: ProjectId(id.into()),
+            eco: EcosystemId::new("python"),
+            project_dir: "/p".into(),
+            env: EnvRoot("/p/.venv".into()),
+            last_seen,
         }
     }
     const DAY: Duration = Duration::from_secs(86_400);
-    fn policy() -> GcPolicy { GcPolicy { project_ttl: 30 * DAY, entry_grace: DAY } }
+    fn policy() -> GcPolicy {
+        GcPolicy {
+            project_ttl: 30 * DAY,
+            entry_grace: DAY,
+        }
+    }
 
     #[test]
     fn gc_never_removes_entries_of_live_projects() {
@@ -317,15 +503,31 @@ mod tests {
         let live = project("live", now);
         let dead = project("dead", now - 90 * DAY);
         let refs = |id: &ProjectId| -> BTreeSet<StoreKey> {
-            if id.0 == "live" { [shared.clone()].into() } else { [shared.clone(), only_dead.clone()].into() }
+            if id.0 == "live" {
+                [shared.clone()].into()
+            } else {
+                [shared.clone(), only_dead.clone()].into()
+            }
         };
         // `live` is alive on disk; `dead` is gone and stale.
         struct ByName;
         impl FsProbe for ByName {
-            fn project_alive(&self, p: &ProjectRecord) -> bool { p.id.0 == "live" }
-            fn entry_age(&self, _: &StoreKey) -> Duration { 365 * DAY }
+            fn project_alive(&self, p: &ProjectRecord) -> bool {
+                p.id.0 == "live"
+            }
+            fn entry_age(&self, _: &StoreKey) -> Duration {
+                365 * DAY
+            }
         }
-        let g = plan_gc(&[live, dead], &refs, &[shared.clone(), only_dead.clone()], &|_| Some(0), &ByName, &policy(), now);
+        let g = plan_gc(
+            &[live, dead],
+            &refs,
+            &[shared.clone(), only_dead.clone()],
+            &|_| Some(0),
+            &ByName,
+            &policy(),
+            now,
+        );
         assert_eq!(g.dead_projects, vec![ProjectId("dead".into())]);
         assert_eq!(g.removable, vec![only_dead]);
     }
@@ -336,15 +538,54 @@ mod tests {
         let now = SystemTime::now();
         let missing_but_recent = project("p", now - DAY); // venv absent, but within TTL
         let refs = |_: &ProjectId| BTreeSet::from([k.clone()]);
-        let g = plan_gc(&[missing_but_recent], &refs, std::slice::from_ref(&k), &|_| Some(0), &Probe { alive: false, age: 365 * DAY }, &policy(), now);
-        assert!(g.dead_projects.is_empty() && g.removable.is_empty(), "within TTL => still a root");
+        let g = plan_gc(
+            &[missing_but_recent],
+            &refs,
+            std::slice::from_ref(&k),
+            &|_| Some(0),
+            &Probe {
+                alive: false,
+                age: 365 * DAY,
+            },
+            &policy(),
+            now,
+        );
+        assert!(
+            g.dead_projects.is_empty() && g.removable.is_empty(),
+            "within TTL => still a root"
+        );
 
         // Unreferenced in the registry, but the kernel says a venv still hardlinks it.
-        let g = plan_gc(&[], &|_| BTreeSet::new(), std::slice::from_ref(&k), &|_| Some(2), &Probe { alive: true, age: 365 * DAY }, &policy(), now);
-        assert!(g.removable.is_empty(), "nlink veto protects entries the registry forgot");
+        let g = plan_gc(
+            &[],
+            &|_| BTreeSet::new(),
+            std::slice::from_ref(&k),
+            &|_| Some(2),
+            &Probe {
+                alive: true,
+                age: 365 * DAY,
+            },
+            &policy(),
+            now,
+        );
+        assert!(
+            g.removable.is_empty(),
+            "nlink veto protects entries the registry forgot"
+        );
 
         // Unreferenced and unlinked, but younger than the grace period.
-        let g = plan_gc(&[], &|_| BTreeSet::new(), std::slice::from_ref(&k), &|_| Some(0), &Probe { alive: true, age: DAY / 2 }, &policy(), now);
+        let g = plan_gc(
+            &[],
+            &|_| BTreeSet::new(),
+            std::slice::from_ref(&k),
+            &|_| Some(0),
+            &Probe {
+                alive: true,
+                age: DAY / 2,
+            },
+            &policy(),
+            now,
+        );
         assert!(g.removable.is_empty(), "grace period protects fresh entries");
     }
 }

@@ -61,7 +61,10 @@ fn stage_commit_get_roundtrip() {
     insert(&store, &k, &[("requests/__init__.py", "x = 1")]);
 
     let art = store.get(&k).expect("committed entry is visible");
-    assert_eq!(fs::read_to_string(art.root.join("requests/__init__.py")).unwrap(), "x = 1");
+    assert_eq!(
+        fs::read_to_string(art.root.join("requests/__init__.py")).unwrap(),
+        "x = 1"
+    );
 }
 
 #[test]
@@ -87,7 +90,12 @@ fn committed_entries_are_read_only() {
     let k = key("numpy", "2.0.0");
     insert(&store, &k, &[("numpy/core/a.py", "pass")]);
     let root = store.get(&k).unwrap().root;
-    for p in [root.clone(), root.join("numpy"), root.join("numpy/core"), root.join("numpy/core/a.py")] {
+    for p in [
+        root.clone(),
+        root.join("numpy"),
+        root.join("numpy/core"),
+        root.join("numpy/core/a.py"),
+    ] {
         assert_eq!(mode(&p) & 0o222, 0, "{} must have no write bits", p.display());
     }
 }
@@ -101,7 +109,11 @@ fn commit_is_idempotent_first_writer_wins() {
     insert(&store, &k, &[("rich.py", "second")]);
     let art = store.get(&k).unwrap();
     assert_eq!(fs::read_to_string(art.root.join("rich.py")).unwrap(), "first");
-    assert_eq!(fs::read_dir(t.0.join(".staging")).unwrap().count(), 0, "loser's staging is cleaned");
+    assert_eq!(
+        fs::read_dir(t.0.join(".staging")).unwrap().count(),
+        0,
+        "loser's staging is cleaned"
+    );
 }
 
 #[test]
@@ -114,7 +126,10 @@ fn remove_deletes_readonly_tree_and_prunes_empty_parents() {
     let lock = store.lock_exclusive().unwrap();
     store.remove(&k, &lock).unwrap();
     assert!(store.get(&k).is_none());
-    assert!(!t.0.join("python").exists(), "empty <eco>/<name>/<version> dirs are pruned");
+    assert!(
+        !t.0.join("python").exists(),
+        "empty <eco>/<name>/<version> dirs are pruned"
+    );
     store.remove(&k, &lock).unwrap(); // removing twice is a no-op
 }
 
@@ -126,7 +141,12 @@ fn keys_lists_every_version_and_ignores_internal_dirs() {
     insert(&store, &key("pydantic", "2.7.0"), &[("a.py", "")]);
     insert(&store, &key("attrs", "23.2.0"), &[("a.py", "")]);
 
-    let versions: Vec<_> = store.keys().unwrap().into_iter().map(|k| (k.name.as_str().to_string(), k.version)).collect();
+    let versions: Vec<_> = store
+        .keys()
+        .unwrap()
+        .into_iter()
+        .map(|k| (k.name.as_str().to_string(), k.version))
+        .collect();
     assert_eq!(
         versions,
         vec![
@@ -161,8 +181,14 @@ fn keys_that_could_escape_the_store_are_rejected() {
     let store = FsStore::open(&t.0).unwrap();
     let lock = store.lock_shared().unwrap();
     for bad in ["..", ".staging", "a/b", "", ".hidden"] {
-        assert!(store.stage(&key(bad, "1.0"), &lock).is_err(), "name {bad:?} must be rejected");
-        assert!(store.stage(&key("ok", bad), &lock).is_err(), "version {bad:?} must be rejected");
+        assert!(
+            store.stage(&key(bad, "1.0"), &lock).is_err(),
+            "name {bad:?} must be rejected"
+        );
+        assert!(
+            store.stage(&key("ok", bad), &lock).is_err(),
+            "version {bad:?} must be rejected"
+        );
         assert!(store.get(&key(bad, "1.0")).is_none());
     }
 }

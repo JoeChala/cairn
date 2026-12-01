@@ -11,8 +11,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use cairn_core::{
-    EcosystemId, EnvRoot, EnvState, LinkError, LinkMode, LinkOutcome, PackageName, ProjectId,
-    StoreKey, Variant,
+    EcosystemId, EnvRoot, EnvState, LinkError, LinkMode, LinkOutcome, PackageName, ProjectId, StoreKey, Variant,
 };
 use serde::{Deserialize, Serialize};
 
@@ -28,7 +27,10 @@ pub struct Receipt {
 
 impl Receipt {
     pub fn new(project_id: Option<ProjectId>) -> Self {
-        Self { project_id, entries: BTreeMap::new() }
+        Self {
+            project_id,
+            entries: BTreeMap::new(),
+        }
     }
 
     pub fn path(env: &EnvRoot) -> PathBuf {
@@ -68,7 +70,10 @@ impl Receipt {
                 },
             );
         }
-        Ok(Self { project_id: raw.project_id.map(ProjectId), entries })
+        Ok(Self {
+            project_id: raw.project_id.map(ProjectId),
+            entries,
+        })
     }
 
     pub fn save(&self, env: &EnvRoot) -> Result<(), LinkError> {
@@ -145,7 +150,11 @@ impl Receipt {
 
     /// The view `EnvLayout::scan` needs.
     pub fn to_env_state(&self, env: &EnvRoot) -> EnvState {
-        EnvState { id: self.project_id.clone(), installed: self.installed(), dangling: self.dangling(env) }
+        EnvState {
+            id: self.project_id.clone(),
+            installed: self.installed(),
+            dangling: self.dangling(env),
+        }
     }
 }
 
@@ -188,7 +197,9 @@ fn parse_mode(s: &str) -> Result<LinkMode, LinkError> {
     }
 }
 fn utf8(p: &Path) -> Result<String, LinkError> {
-    p.to_str().map(str::to_owned).ok_or_else(|| LinkError(format!("non-UTF-8 path cannot be recorded: {}", p.display())))
+    p.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| LinkError(format!("non-UTF-8 path cannot be recorded: {}", p.display())))
 }
 fn err(what: &str, path: &Path, e: io::Error) -> LinkError {
     LinkError(format!("{what} ({}): {e}", path.display()))

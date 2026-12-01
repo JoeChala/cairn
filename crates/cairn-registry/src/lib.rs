@@ -21,8 +21,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cairn_core::{
-    EcosystemId, EnvRoot, PackageName, ProjectId, ProjectRecord, Registry, RegistryError, StoreKey,
-    Variant,
+    EcosystemId, EnvRoot, PackageName, ProjectId, ProjectRecord, Registry, RegistryError, StoreKey, Variant,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
@@ -60,8 +59,7 @@ impl SqliteRegistry {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, RegistryError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| RegistryError(format!("create {}: {e}", parent.display())))?;
+            std::fs::create_dir_all(parent).map_err(|e| RegistryError(format!("create {}: {e}", parent.display())))?;
         }
         let conn = Connection::open(path).map_err(|e| db_err(&format!("open {}", path.display()), e))?;
         Self::init(conn)
@@ -72,8 +70,10 @@ impl SqliteRegistry {
     }
 
     fn init(mut conn: Connection) -> Result<Self, RegistryError> {
-        conn.busy_timeout(BUSY_TIMEOUT).map_err(|e| db_err("set busy timeout", e))?;
-        conn.pragma_update(None, "foreign_keys", true).map_err(|e| db_err("enable foreign keys", e))?;
+        conn.busy_timeout(BUSY_TIMEOUT)
+            .map_err(|e| db_err("set busy timeout", e))?;
+        conn.pragma_update(None, "foreign_keys", true)
+            .map_err(|e| db_err("enable foreign keys", e))?;
         // Returns a row ("wal", or "memory" for in-memory dbs), so it must be queried.
         conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))
             .map_err(|e| db_err("enable WAL", e))?;
@@ -91,7 +91,10 @@ impl SqliteRegistry {
     pub fn touch_at(&self, id: &ProjectId, at: SystemTime) -> Result<(), RegistryError> {
         let n = self
             .conn()
-            .execute("UPDATE projects SET last_seen = ?1 WHERE id = ?2", params![to_secs(at), id.0])
+            .execute(
+                "UPDATE projects SET last_seen = ?1 WHERE id = ?2",
+                params![to_secs(at), id.0],
+            )
             .map_err(|e| db_err("touch project", e))?;
         require_known(n, id)
     }
@@ -107,11 +110,13 @@ impl SqliteRegistry {
             )
             .map_err(|e| db_err("prepare reverse lookup", e))?;
         let rows = stmt
-            .query_map(params![key.eco.as_str(), key.name.as_str(), key.version, key.variant.0], |r| {
-                r.get::<_, String>(0)
-            })
+            .query_map(
+                params![key.eco.as_str(), key.name.as_str(), key.version, key.variant.0],
+                |r| r.get::<_, String>(0),
+            )
             .map_err(|e| db_err("reverse lookup", e))?;
-        rows.map(|r| r.map(ProjectId).map_err(|e| db_err("read reverse lookup", e))).collect()
+        rows.map(|r| r.map(ProjectId).map_err(|e| db_err("read reverse lookup", e)))
+            .collect()
     }
 }
 
@@ -222,7 +227,8 @@ fn migrate(conn: &mut Connection) -> Result<(), RegistryError> {
     match version {
         0 => {
             tx.execute_batch(SCHEMA_V1).map_err(|e| db_err("create schema", e))?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(|e| db_err("set schema version", e))?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .map_err(|e| db_err("set schema version", e))?;
         }
         SCHEMA_VERSION => {}
         newer => {
@@ -235,7 +241,8 @@ fn migrate(conn: &mut Connection) -> Result<(), RegistryError> {
 }
 
 fn begin(conn: &mut Connection) -> Result<Transaction<'_>, RegistryError> {
-    conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| db_err("begin transaction", e))
+    conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| db_err("begin transaction", e))
 }
 
 fn db_err(what: &str, e: rusqlite::Error) -> RegistryError {
@@ -255,7 +262,8 @@ fn require_known(rows_changed: usize, id: &ProjectId) -> Result<(), RegistryErro
 }
 
 fn path_str(p: &Path) -> Result<&str, RegistryError> {
-    p.to_str().ok_or_else(|| RegistryError(format!("non-UTF-8 path cannot be registered: {}", p.display())))
+    p.to_str()
+        .ok_or_else(|| RegistryError(format!("non-UTF-8 path cannot be registered: {}", p.display())))
 }
 
 fn to_secs(t: SystemTime) -> i64 {

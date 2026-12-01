@@ -1,0 +1,249 @@
+//! The Python ecosystem for cairn. Everything language-specific lives here; the engine only
+//! sees the [`cairn_core::Ecosystem`] trait.
+//!
+//! Resolution, locking and fetching are delegated to `uv`; this crate decides *what* the
+//! results mean for the store (which variant, which files go where).
+
+mod interpreter;
+mod layout;
+mod pylock;
+mod tools;
+mod uv;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use cairn_core::{
+    EcoError, Ecosystem, EcosystemId, EnvLayout, Fetcher, LockSet, ManifestEditor, ManifestRef, PackageName,
+    Requirement, Requirements, Resolver,
+};
+
+pub use interpreter::Interpreter;
+pub use layout::{entry_script, parse_entry_points, site_packages_rel, EntryPoint, VenvLayout};
+pub use pylock::{parse_pylock, PURE_VARIANT};
+pub use tools::{UvEditor, UvFetcher, UvResolver};
+pub use uv::{classify, Uv, UvFailure};
+
+pub const ECOSYSTEM: &str = "python";
+pub const MANIFEST: &str = "pyproject.toml";
+
+pub fn ecosystem_id() -> EcosystemId {
+    EcosystemId::new(ECOSYSTEM)
+}
+
+/// PEP 503: lowercase, and runs of `-`, `_`, `.` collapse to a single `-`.
+pub fn normalize_name(raw: &str) -> PackageName {
+    let mut out = String::with_capacity(raw.len());
+    let mut sep = false;
+    for c in raw.trim().chars() {
+        if matches!(c, '-' | '_' | '.') {
+            sep = true;
+        } else {
+            if sep && !out.is_empty() {
+                out.push('-');
+            }
+            sep = false;
+            out.extend(c.to_lowercase());
+        }
+    }
+    PackageName::from_normalized(out)
+}
+
+pub struct PythonEcosystem {
+    resolver: UvResolver,
+    fetcher: UvFetcher,
+    env: VenvLayout,
+    editor: UvEditor,
+}
+
+impl Default for PythonEcosystem {
+    fn default() -> Self {
+        Self::with_uv(Uv::from_env())
+    }
+}
+
+impl PythonEcosystem {
+    pub fn with_uv(uv: Uv) -> Self {
+        Self {
+            resolver: UvResolver { uv: uv.clone() },
+            fetcher: UvFetcher { uv: uv.clone() },
+            env: VenvLayout::new(uv.clone()),
+            editor: UvEditor { uv },
+        }
+    }
+}
+
+impl Ecosystem for PythonEcosystem {
+    fn id(&self) -> EcosystemId {
+        ecosystem_id()
+    }
+
+    fn detect(&self, project_dir: &Path) -> Option<ManifestRef> {
+        let path = project_dir.join(MANIFEST);
+        path.is_file().then(|| ManifestRef {
+            eco: ecosystem_id(),
+            path,
+        })
+    }
+
+    fn normalize_name(&self, raw: &str) -> PackageName {
+        normalize_name(raw)
+    }
+
+    fn read_requirements(&self, m: &ManifestRef) -> Result<Requirements, EcoError> {
+        let text = fs::read_to_string(&m.path).map_err(|e| EcoError(format!("read {}: {e}", m.path.display())))?;
+        let doc: toml::Value =
+            toml::from_str(&text).map_err(|e| EcoError(format!("{} is not valid TOML: {e}", m.path.display())))?;
+        let project = doc
+            .get("project")
+            .ok_or_else(|| EcoError(format!("{} has no [project] table", m.path.display())))?;
+        let direct = project
+            .get("dependencies")
+            .and_then(|d| d.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str()).map(parse_requirement).collect())
+            .unwrap_or_default();
+        Ok(Requirements {
+            manifest: m.clone(),
+            direct,
+        })
+    }
+
+    /// A venv holds exactly one version of each distribution.
+    fn validate(&self, lock: &LockSet) -> Result<(), EcoError> {
+        let mut seen: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for k in lock.0.keys() {
+            seen.entry(k.name.as_str()).or_default().push(k.version.as_str());
+        }
+        let dups: Vec<String> = seen
+            .into_iter()
+            .filter(|(_, v)| v.len() > 1)
+            .map(|(n, v)| format!("{n} ({})", v.join(", ")))
+            .collect();
+        if dups.is_empty() {
+            Ok(())
+        } else {
+            Err(EcoError(format!(
+                "a virtualenv can hold one version per package, but the lock has several of: {}",
+                dups.join("; ")
+            )))
+        }
+    }
+
+    fn resolver(&self) -> &dyn Resolver {
+        &self.resolver
+    }
+    fn fetcher(&self) -> &dyn Fetcher {
+        &self.fetcher
+    }
+    fn env(&self) -> &dyn EnvLayout {
+        &self.env
+    }
+    fn editor(&self) -> &dyn ManifestEditor {
+        &self.editor
+    }
+}
+
+fn parse_requirement(s: &str) -> Requirement {
+    let s = s.trim();
+    let end = s
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        .unwrap_or(s.len());
+    Requirement {
+        name: normalize_name(&s[..end]),
+        spec: s[end..].trim().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cairn_core::{LockedPackage, StoreKey, Variant};
+
+    #[test]
+    fn names_are_normalised_per_pep_503() {
+        for (raw, want) in [
+            ("Requests", "requests"),
+            ("charset_normalizer", "charset-normalizer"),
+            ("Foo.Bar__baz", "foo-bar-baz"),
+            ("zope.interface", "zope-interface"),
+            ("  Django  ", "django"),
+            ("a--b", "a-b"),
+        ] {
+            assert_eq!(normalize_name(raw).as_str(), want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn detects_only_projects_with_a_pyproject() {
+        let t = tempfile::tempdir().unwrap();
+        let eco = PythonEcosystem::default();
+        assert!(eco.detect(t.path()).is_none());
+        fs::write(t.path().join(MANIFEST), "[project]\nname='x'\n").unwrap();
+        assert_eq!(eco.detect(t.path()).unwrap().path, t.path().join(MANIFEST));
+    }
+
+    #[test]
+    fn reads_direct_requirements_with_their_specifiers() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join(MANIFEST);
+        fs::write(
+            &p,
+            "[project]\nname='x'\ndependencies=['Requests>=2,<3', 'rich[jupyter] ; python_version>\"3.8\"', 'six']\n",
+        )
+        .unwrap();
+        let eco = PythonEcosystem::default();
+        let req = eco
+            .read_requirements(&ManifestRef {
+                eco: ecosystem_id(),
+                path: p,
+            })
+            .unwrap();
+        let got: Vec<_> = req
+            .direct
+            .iter()
+            .map(|r| (r.name.as_str().to_string(), r.spec.clone()))
+            .collect();
+        assert_eq!(got[0], ("requests".to_string(), ">=2,<3".to_string()));
+        assert_eq!(got[1].0, "rich");
+        assert_eq!(got[2], ("six".to_string(), String::new()));
+    }
+
+    #[test]
+    fn a_pyproject_without_a_project_table_is_a_clear_error() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join(MANIFEST);
+        fs::write(&p, "[tool.black]\nline-length = 100\n").unwrap();
+        let err = PythonEcosystem::default()
+            .read_requirements(&ManifestRef {
+                eco: ecosystem_id(),
+                path: p,
+            })
+            .unwrap_err();
+        assert!(err.0.contains("[project]"), "{err:?}");
+    }
+
+    #[test]
+    fn validate_rejects_two_versions_of_one_package() {
+        let key = |v: &str| StoreKey {
+            eco: ecosystem_id(),
+            name: normalize_name("six"),
+            version: v.into(),
+            variant: Variant("py3-none-any".into()),
+        };
+        let mut lock = LockSet::default();
+        for v in ["1.16.0", "1.17.0"] {
+            lock.0.insert(
+                key(v),
+                LockedPackage {
+                    key: key(v),
+                    hashes: vec!["h".into()],
+                },
+            );
+        }
+        let err = PythonEcosystem::default().validate(&lock).unwrap_err();
+        assert!(err.0.contains("six (1.16.0, 1.17.0)"), "{err:?}");
+        lock.0.remove(&key("1.16.0"));
+        assert!(PythonEcosystem::default().validate(&lock).is_ok());
+    }
+}

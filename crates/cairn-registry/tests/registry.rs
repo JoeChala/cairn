@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cairn_core::{
-    plan_gc, EcosystemId, EnvRoot, FsProbe, GcPolicy, PackageName, ProjectId, ProjectRecord,
-    Registry, StoreKey, Variant,
+    plan_gc, EcosystemId, EnvRoot, FsProbe, GcPolicy, PackageName, ProjectId, ProjectRecord, Registry, StoreKey,
+    Variant,
 };
 use cairn_registry::SqliteRegistry;
 
@@ -16,7 +16,11 @@ static N: AtomicU64 = AtomicU64::new(0);
 struct TempDir(PathBuf);
 impl TempDir {
     fn new() -> Self {
-        let p = std::env::temp_dir().join(format!("cairn-registry-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let p = std::env::temp_dir().join(format!(
+            "cairn-registry-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
         fs::create_dir_all(&p).unwrap();
         Self(p)
     }
@@ -69,7 +73,15 @@ fn upsert_and_list_roundtrip() {
 
     let got = r.projects().unwrap();
     assert_eq!(got.len(), 2);
-    assert_eq!((got[0].id.clone(), got[0].project_dir.clone(), got[0].env.clone(), got[0].last_seen), (a.id, a.project_dir, a.env, a.last_seen));
+    assert_eq!(
+        (
+            got[0].id.clone(),
+            got[0].project_dir.clone(),
+            got[0].env.clone(),
+            got[0].last_seen
+        ),
+        (a.id, a.project_dir, a.env, a.last_seen)
+    );
     assert_eq!(got[1].id, b.id);
 }
 
@@ -85,21 +97,30 @@ fn upserting_the_same_id_updates_it_so_moved_projects_are_followed() {
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].project_dir, PathBuf::from("/new/a"));
     assert_eq!(got[0].env, EnvRoot(PathBuf::from("/new/a/.venv")));
-    assert_eq!(r.referenced_keys(&pid("a")).unwrap(), set(&[key("six", "1.0")]), "moving keeps the project's entries");
+    assert_eq!(
+        r.referenced_keys(&pid("a")).unwrap(),
+        set(&[key("six", "1.0")]),
+        "moving keeps the project's entries"
+    );
 }
 
 #[test]
 fn a_new_id_at_an_existing_env_path_evicts_the_stale_record() {
     let r = SqliteRegistry::open_in_memory().unwrap();
-    r.upsert_project(&project("old", "/work/p", secs_ago(30 * DAY))).unwrap();
+    r.upsert_project(&project("old", "/work/p", secs_ago(30 * DAY)))
+        .unwrap();
     r.set_env_contents(&pid("old"), &set(&[key("six", "1.0")])).unwrap();
 
     // The venv at /work/p/.venv was recreated and got a fresh id.
-    r.upsert_project(&project("new", "/work/p", secs_ago(Duration::ZERO))).unwrap();
+    r.upsert_project(&project("new", "/work/p", secs_ago(Duration::ZERO)))
+        .unwrap();
 
     let ids: Vec<_> = r.projects().unwrap().into_iter().map(|p| p.id.0).collect();
     assert_eq!(ids, ["new"]);
-    assert!(r.referenced_keys(&pid("old")).unwrap().is_empty(), "stale record's entries are gone too");
+    assert!(
+        r.referenced_keys(&pid("old")).unwrap().is_empty(),
+        "stale record's entries are gone too"
+    );
 }
 
 #[test]
@@ -107,7 +128,8 @@ fn set_env_contents_replaces_rather_than_appends() {
     let r = SqliteRegistry::open_in_memory().unwrap();
     r.upsert_project(&project("a", "/work/a", secs_ago(DAY))).unwrap();
 
-    r.set_env_contents(&pid("a"), &set(&[key("six", "1.0"), key("attrs", "23.2")])).unwrap();
+    r.set_env_contents(&pid("a"), &set(&[key("six", "1.0"), key("attrs", "23.2")]))
+        .unwrap();
     assert_eq!(r.referenced_keys(&pid("a")).unwrap().len(), 2);
 
     r.set_env_contents(&pid("a"), &set(&[key("attrs", "24.1")])).unwrap();
@@ -132,9 +154,11 @@ fn keys_roundtrip_every_field_and_distinguish_versions_and_variants() {
 fn shared_packages_are_found_by_reverse_lookup() {
     let r = SqliteRegistry::open_in_memory().unwrap();
     for id in ["a", "b", "c"] {
-        r.upsert_project(&project(id, &format!("/work/{id}"), secs_ago(DAY))).unwrap();
+        r.upsert_project(&project(id, &format!("/work/{id}"), secs_ago(DAY)))
+            .unwrap();
     }
-    r.set_env_contents(&pid("a"), &set(&[key("six", "1.0"), key("attrs", "23")])).unwrap();
+    r.set_env_contents(&pid("a"), &set(&[key("six", "1.0"), key("attrs", "23")]))
+        .unwrap();
     r.set_env_contents(&pid("b"), &set(&[key("six", "1.0")])).unwrap();
     r.set_env_contents(&pid("c"), &set(&[key("six", "2.0")])).unwrap();
 
@@ -157,7 +181,11 @@ fn forget_cascades_and_is_idempotent() {
 
     assert_eq!(r.projects().unwrap().len(), 1);
     assert!(r.referenced_keys(&pid("a")).unwrap().is_empty());
-    assert_eq!(r.projects_using(&key("six", "1.0")).unwrap(), vec![pid("b")], "b is unaffected");
+    assert_eq!(
+        r.projects_using(&key("six", "1.0")).unwrap(),
+        vec![pid("b")],
+        "b is unaffected"
+    );
 }
 
 #[test]
@@ -165,7 +193,10 @@ fn unknown_projects_are_errors_not_silent_noops() {
     let r = SqliteRegistry::open_in_memory().unwrap();
     assert!(r.set_env_contents(&pid("ghost"), &set(&[key("six", "1.0")])).is_err());
     assert!(r.touch(&pid("ghost")).is_err());
-    assert!(r.referenced_keys(&pid("ghost")).unwrap().is_empty(), "reading an unknown project is just empty");
+    assert!(
+        r.referenced_keys(&pid("ghost")).unwrap().is_empty(),
+        "reading an unknown project is just empty"
+    );
 }
 
 #[test]
@@ -220,8 +251,10 @@ fn concurrent_writers_from_separate_handles_do_not_lose_updates_or_hit_locked_er
                 let r = SqliteRegistry::open(&*path).unwrap(); // each worker = its own connection, like its own process
                 for i in 0..25 {
                     let id = format!("w{w}-p{i}");
-                    r.upsert_project(&project(&id, &format!("/work/{id}"), secs_ago(DAY))).unwrap();
-                    r.set_env_contents(&pid(&id), &set(&[key("six", "1.0"), key(&format!("pkg{w}"), "1")])).unwrap();
+                    r.upsert_project(&project(&id, &format!("/work/{id}"), secs_ago(DAY)))
+                        .unwrap();
+                    r.set_env_contents(&pid(&id), &set(&[key("six", "1.0"), key(&format!("pkg{w}"), "1")]))
+                        .unwrap();
                 }
             })
         })
@@ -253,28 +286,50 @@ impl FsProbe for Probe {
 fn registry_feeds_plan_gc_end_to_end() {
     let r = SqliteRegistry::open_in_memory().unwrap();
     r.upsert_project(&project("live", "/work/live", secs_ago(DAY))).unwrap();
-    r.upsert_project(&project("dead", "/work/dead", secs_ago(90 * DAY))).unwrap();
-    r.upsert_project(&project("recent-but-missing", "/work/rm", secs_ago(2 * DAY))).unwrap();
+    r.upsert_project(&project("dead", "/work/dead", secs_ago(90 * DAY)))
+        .unwrap();
+    r.upsert_project(&project("recent-but-missing", "/work/rm", secs_ago(2 * DAY)))
+        .unwrap();
 
-    let (shared, dead_only, rm_only, orphan) = (key("shared", "1"), key("dead-only", "1"), key("rm-only", "1"), key("orphan", "1"));
-    r.set_env_contents(&pid("live"), &set(std::slice::from_ref(&shared))).unwrap();
-    r.set_env_contents(&pid("dead"), &set(&[shared.clone(), dead_only.clone()])).unwrap();
-    r.set_env_contents(&pid("recent-but-missing"), &set(std::slice::from_ref(&rm_only))).unwrap();
+    let (shared, dead_only, rm_only, orphan) = (
+        key("shared", "1"),
+        key("dead-only", "1"),
+        key("rm-only", "1"),
+        key("orphan", "1"),
+    );
+    r.set_env_contents(&pid("live"), &set(std::slice::from_ref(&shared)))
+        .unwrap();
+    r.set_env_contents(&pid("dead"), &set(&[shared.clone(), dead_only.clone()]))
+        .unwrap();
+    r.set_env_contents(&pid("recent-but-missing"), &set(std::slice::from_ref(&rm_only)))
+        .unwrap();
 
     let projects = r.projects().unwrap();
     let refs = |id: &ProjectId| r.referenced_keys(id).unwrap();
     let all = vec![shared.clone(), dead_only.clone(), rm_only.clone(), orphan.clone()];
-    let policy = GcPolicy { project_ttl: 30 * DAY, entry_grace: DAY };
-    let probe = Probe { alive: ["live".to_string()].into() };
+    let policy = GcPolicy {
+        project_ttl: 30 * DAY,
+        entry_grace: DAY,
+    };
+    let probe = Probe {
+        alive: ["live".to_string()].into(),
+    };
 
     let plan = plan_gc(&projects, &refs, &all, &|_| Some(0), &probe, &policy, SystemTime::now());
 
-    assert_eq!(plan.dead_projects, vec![pid("dead")], "missing + past TTL => dead; missing but recent => kept");
+    assert_eq!(
+        plan.dead_projects,
+        vec![pid("dead")],
+        "missing + past TTL => dead; missing but recent => kept"
+    );
     let mut removable = plan.removable.clone();
     removable.sort();
     let mut expected = vec![dead_only, orphan];
     expected.sort();
-    assert_eq!(removable, expected, "shared stays (live uses it), rm-only stays (project still within TTL)");
+    assert_eq!(
+        removable, expected,
+        "shared stays (live uses it), rm-only stays (project still within TTL)"
+    );
 
     // The engine would now forget dead projects; afterwards nothing references dead-only.
     for id in &plan.dead_projects {

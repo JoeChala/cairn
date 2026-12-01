@@ -1,0 +1,2 @@
+# Matches the width the code was written to; the default (100) rewraps far more.
+max_width = 120
