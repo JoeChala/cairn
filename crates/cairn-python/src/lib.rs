@@ -4,6 +4,7 @@
 //! Resolution, locking and fetching are delegated to `uv`; this crate decides *what* the
 //! results mean for the store (which variant, which files go where).
 
+mod conflicts;
 mod interpreter;
 mod layout;
 mod pylock;
@@ -89,6 +90,10 @@ impl Ecosystem for PythonEcosystem {
 
     fn normalize_name(&self, raw: &str) -> PackageName {
         normalize_name(raw)
+    }
+
+    fn propose(&self, c: &cairn_core::Conflict, req: &Requirements) -> Vec<cairn_core::Proposal> {
+        conflicts::propose(c, req)
     }
 
     fn read_requirements(&self, m: &ManifestRef) -> Result<Requirements, EcoError> {

@@ -15,7 +15,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cairn_core::ResolveError;
-use cairn_engine::{Engine, EngineError, Options, Paths, Silent};
+use cairn_engine::{AutoDecider, Engine, EngineError, Options, Paths, Silent};
 use cairn_store::force_remove_all;
 
 static N: AtomicU64 = AtomicU64::new(0);
@@ -38,6 +38,16 @@ impl Rig {
         })
         .unwrap();
         Self { root, engine }
+    }
+    /// Same, but a conflict with a proposal is fixed without asking.
+    fn auto() -> Self {
+        let mut rig = Self::new();
+        rig.engine = Engine::open_default(&Paths {
+            home: rig.root.join("home"),
+        })
+        .unwrap()
+        .with_decider(Box::new(AutoDecider));
+        rig
     }
     fn project(&self, name: &str) -> PathBuf {
         let p = self.root.join("projects").join(name);
@@ -248,4 +258,36 @@ fn serving_the_same_package_twice_with_different_pins_replaces_the_pin() {
     assert_eq!(python(&dir, "import six; print(six.__version__)"), "1.16.0");
     rig.serve(&dir, &["six==1.17.0"]).unwrap();
     assert_eq!(python(&dir, "import six; print(six.__version__)"), "1.17.0");
+}
+
+#[test]
+#[ignore = "needs uv and network"]
+fn a_pin_that_clashes_with_a_dependency_is_fixed_when_the_decider_agrees() {
+    let rig = Rig::auto();
+    let dir = rig.project("app");
+    let manifest = "[project]\nname = \"app\"\nversion = \"0.1.0\"\nrequires-python = \">=3.9\"\ndependencies = [\"idna==2.0\", \"requests==2.31.0\"]\n";
+    fs::write(dir.join("pyproject.toml"), manifest).unwrap();
+
+    rig.init(&dir).unwrap();
+
+    let after = fs::read_to_string(dir.join("pyproject.toml")).unwrap();
+    assert!(after.contains("idna>=2.5") && !after.contains("idna==2.0"), "{after}");
+    assert!(
+        after.contains("requests==2.31.0"),
+        "everything else is left alone:\n{after}"
+    );
+    assert!(python(&dir, "import requests; print(requests.__version__)").contains("2.31.0"));
+}
+
+#[test]
+#[ignore = "needs uv and network"]
+fn a_conflict_with_no_proposal_is_still_just_an_error_even_when_auto() {
+    let rig = Rig::auto();
+    let dir = rig.project("app");
+    let manifest = "[project]\nname = \"app\"\nversion = \"0.1.0\"\nrequires-python = \">=3.9\"\ndependencies = [\"six==1.16.0\", \"six==1.17.0\"]\n";
+    fs::write(dir.join("pyproject.toml"), manifest).unwrap();
+
+    let err = rig.init(&dir).unwrap_err();
+    assert!(matches!(err, EngineError::Resolve(ResolveError::Conflict(_))), "{err}");
+    assert_eq!(fs::read_to_string(dir.join("pyproject.toml")).unwrap(), manifest);
 }

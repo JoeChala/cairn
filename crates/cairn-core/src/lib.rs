@@ -86,7 +86,7 @@ pub struct LinkError(pub String);
 #[derive(Debug)]
 pub struct RegistryError(pub String);
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Conflict {
     pub involved: Vec<Requirement>,
     pub explanation: String,
@@ -114,6 +114,11 @@ pub trait Ecosystem: Send + Sync {
     fn fetcher(&self) -> &dyn Fetcher;
     fn env(&self) -> &dyn EnvLayout;
     fn editor(&self) -> &dyn ManifestEditor;
+
+    /// Ways to edit the manifest so `c` goes away, best first. Empty when this ecosystem cannot tell.
+    fn propose(&self, _c: &Conflict, _req: &Requirements) -> Vec<Proposal> {
+        Vec::new()
+    }
 }
 
 pub struct ResolveHints {
@@ -307,17 +312,16 @@ pub struct Proposal {
     pub reason: String,
 }
 
-pub trait ConflictStrategy: Send + Sync {
-    fn propose(&self, c: &Conflict, req: &Requirements) -> Vec<Proposal>;
-}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
     Apply(usize),
     Abort,
 }
-/// Interactive impl prompts; Auto impl picks the first proposal. Same orchestration code.
+/// Interactive impl prompts; the auto impl picks the first proposal. Same orchestration code.
 pub trait Decider: Send + Sync {
     fn decide(&self, c: &Conflict, ps: &[Proposal]) -> Decision;
 }
+#[derive(Clone, Debug)]
 pub enum AuditEvent {
     ProposalApplied(Proposal),
     ProposalRejected(Proposal),

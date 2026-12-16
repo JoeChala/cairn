@@ -6,13 +6,18 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use cairn_core::{
     EcoError, Ecosystem, EcosystemId, EnvLayout, EnvOpts, EnvRoot, EnvState, FetchError, Fetcher, LinkMode, LockSet,
     LockedPackage, ManifestEditor, ManifestRef, Materialization, PackageName, ProjectOpts, Requirements, ResolveError,
     ResolveHints, Resolver, StoreKey, StoredArtifact, Variant,
 };
-use cairn_engine::{Engine, EngineError, Event, Options, Reporter, Silent};
+use cairn_engine::{
+    AbortDecider, AutoDecider, Engine, EngineError, Event, FileAuditLog, FindingKind, GcOptions, Options, Reporter,
+    Silent,
+};
+use cairn_link::receipt::Receipt;
 use cairn_link::FsLinker;
 use cairn_python::VenvLayout;
 use cairn_registry::SqliteRegistry;
@@ -28,6 +33,8 @@ struct World {
     fetches: AtomicUsize,
     fail_fetch_for: Mutex<Option<String>>,
     fail_add: AtomicBool,
+    /// While set, resolving conflicts until the manifest was given exactly this spec.
+    fix: Mutex<Option<String>>,
 }
 
 impl World {
@@ -38,6 +45,7 @@ impl World {
             fetches: AtomicUsize::new(0),
             fail_fetch_for: Mutex::new(None),
             fail_add: AtomicBool::new(false),
+            fix: Mutex::new(None),
         })
     }
     fn set_specs(&self, names: &[&str]) {
@@ -46,6 +54,7 @@ impl World {
 }
 
 struct Fake {
+    w: Arc<World>,
     resolver: FakeResolver,
     fetcher: FakeFetcher,
     layout: FakeLayout,
@@ -55,6 +64,7 @@ struct Fake {
 impl Fake {
     fn new(w: &Arc<World>) -> Self {
         Self {
+            w: w.clone(),
             resolver: FakeResolver(w.clone()),
             fetcher: FakeFetcher(w.clone()),
             layout: FakeLayout(VenvLayout::default()),
@@ -66,6 +76,20 @@ impl Fake {
 impl Ecosystem for Fake {
     fn id(&self) -> EcosystemId {
         EcosystemId::new("fake")
+    }
+
+    fn propose(&self, _: &cairn_core::Conflict, _: &Requirements) -> Vec<cairn_core::Proposal> {
+        match self.w.fix.lock().unwrap().as_deref() {
+            // A proposal that offers "alpha>=2" regardless of what the world really wants.
+            Some(_) => vec![cairn_core::Proposal {
+                change: cairn_core::ManifestChange::Override(cairn_core::Requirement {
+                    name: self.normalize_name("alpha"),
+                    spec: ">=2".into(),
+                }),
+                reason: "alpha must be at least 2".into(),
+            }],
+            None => Vec::new(),
+        }
     }
     fn detect(&self, dir: &Path) -> Option<ManifestRef> {
         let path = dir.join("pyproject.toml");
@@ -113,6 +137,14 @@ impl Resolver for FakeResolver {
             hints.env.is_some(),
             "the engine must say which environment it resolves for"
         );
+        if let Some(fix) = self.0.fix.lock().unwrap().as_ref() {
+            if !self.0.specs.lock().unwrap().contains(fix) {
+                return Err(ResolveError::Conflict(cairn_core::Conflict {
+                    involved: vec![],
+                    explanation: "alpha is pinned too low".into(),
+                }));
+            }
+        }
         let version = self.0.version.lock().unwrap().clone();
         let mut set = LockSet::default();
         for name in self.0.specs.lock().unwrap().iter() {
@@ -175,7 +207,7 @@ impl ManifestEditor for FakeEditor {
             path,
         })
     }
-    fn add(&self, _: &ManifestRef, specs: &[String], _: &ProjectOpts) -> Result<(), ResolveError> {
+    fn add(&self, m: &ManifestRef, specs: &[String], _: &ProjectOpts) -> Result<(), ResolveError> {
         if self.0.fail_add.load(Ordering::SeqCst) {
             return Err(ResolveError::Conflict(cairn_core::Conflict {
                 involved: vec![],
@@ -183,6 +215,11 @@ impl ManifestEditor for FakeEditor {
             }));
         }
         self.0.specs.lock().unwrap().extend(specs.iter().cloned());
+        let mut text = fs::read_to_string(&m.path).unwrap_or_default();
+        for spec in specs {
+            text.push_str(&format!("# added {spec}\n"));
+        }
+        fs::write(&m.path, text).unwrap();
         Ok(())
     }
 }
@@ -199,6 +236,9 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
+        Self::new_with(|e| e)
+    }
+    fn new_with(tune: impl FnOnce(Engine) -> Engine) -> Self {
         let root = std::env::temp_dir().join(format!(
             "cairn-engine-test-{}-{}",
             std::process::id(),
@@ -212,6 +252,7 @@ impl Rig {
             Box::new(FsLinker::default()),
             Box::new(SqliteRegistry::open(root.join("home/registry.db")).unwrap()),
         );
+        let engine = tune(engine);
         Self { root, engine, w }
     }
     fn project(&self, name: &str) -> PathBuf {
@@ -248,6 +289,7 @@ impl Reporter for Recorder {
             Event::Unlinking { name, version } => format!("unlink {name} {version}"),
             Event::Fetching { name, version } => format!("fetch {name} {version}"),
             Event::Linking { name, version } => format!("link {name} {version}"),
+            Event::ApplyingProposal(why) => format!("fix {why}"),
         };
         self.0.lock().unwrap().push(s);
     }
@@ -539,4 +581,515 @@ fn symlink_requests_are_honoured_and_reported() {
         .unwrap()
         .file_type()
         .is_symlink());
+}
+
+// ───────────── gc and ls ─────────────
+
+/// Entry age is judged from file mtimes; make sure "now" is strictly later than the commit.
+fn let_entries_age() {
+    std::thread::sleep(Duration::from_millis(30));
+}
+
+fn eager() -> GcOptions {
+    GcOptions {
+        entry_grace: Duration::ZERO,
+        ..GcOptions::default()
+    }
+}
+
+/// alpha is used by the project; beta was installed, then dropped, so only the store still has it.
+fn app_with_an_orphaned_beta(rig: &Rig) -> PathBuf {
+    let dir = rig.project("app");
+    rig.serve(&dir, &["alpha", "beta"]).unwrap();
+    rig.w.set_specs(&["alpha"]);
+    rig.init(&dir).unwrap();
+    let_entries_age();
+    dir
+}
+
+#[test]
+fn gc_removes_only_what_nothing_references_and_a_dry_run_changes_nothing() {
+    let rig = Rig::new();
+    let dir = app_with_an_orphaned_beta(&rig);
+
+    let dry = rig
+        .engine
+        .gc(&GcOptions {
+            dry_run: true,
+            ..eager()
+        })
+        .unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(
+        dry.removed.iter().map(|r| r.key.clone()).collect::<Vec<_>>(),
+        vec![key("beta", "1.0")]
+    );
+    assert!(dry.reclaimed_bytes() > 0);
+    assert_eq!(rig.engine.store().keys().unwrap().len(), 2, "dry run removes nothing");
+
+    let real = rig.engine.gc(&eager()).unwrap();
+    assert_eq!(real.removed.len(), 1);
+    assert_eq!(real.kept, 1);
+    assert_eq!(rig.engine.store().keys().unwrap(), vec![key("alpha", "1.0")]);
+    assert_eq!(
+        read(&dir, &format!("{SP}/alpha/__init__.py")),
+        "version=1.0",
+        "the live venv is untouched"
+    );
+
+    assert!(
+        rig.engine.gc(&eager()).unwrap().removed.is_empty(),
+        "a second run has nothing to do"
+    );
+}
+
+#[test]
+fn the_grace_period_protects_fresh_entries() {
+    let rig = Rig::new();
+    app_with_an_orphaned_beta(&rig);
+    let r = rig.engine.gc(&GcOptions::default()).unwrap(); // default grace: one day
+    assert!(r.removed.is_empty());
+    assert_eq!(r.kept, 2);
+}
+
+#[test]
+fn references_come_from_the_receipt_even_if_the_registry_forgot_them() {
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    let report = rig.serve(&dir, &["alpha"]).unwrap();
+    // Simulate a registry that is behind (e.g. a crash between linking and recording).
+    rig.engine
+        .registry()
+        .set_env_contents(&report.project_id, &Default::default())
+        .unwrap();
+    let_entries_age();
+
+    let r = rig.engine.gc(&eager()).unwrap();
+    assert!(r.removed.is_empty(), "the venv's own receipt still protects alpha");
+    assert_eq!(read(&dir, &format!("{SP}/alpha/__init__.py")), "version=1.0");
+}
+
+#[test]
+fn an_entry_hardlinked_by_an_unknown_venv_is_kept_until_that_link_is_gone() {
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    rig.serve(&dir, &["alpha"]).unwrap();
+    rig.w.set_specs(&[]);
+    rig.init(&dir).unwrap(); // alpha is now unreferenced by anything cairn knows about
+    let_entries_age();
+
+    let stray = rig.root.join("some-other-venv-file.py");
+    let in_store = rig
+        .engine
+        .store()
+        .get(&key("alpha", "1.0"))
+        .unwrap()
+        .root
+        .join("alpha/__init__.py");
+    fs::hard_link(&in_store, &stray).unwrap();
+
+    assert!(
+        rig.engine.gc(&eager()).unwrap().removed.is_empty(),
+        "the kernel link count vetoes removal"
+    );
+    fs::remove_file(&stray).unwrap();
+    assert_eq!(rig.engine.gc(&eager()).unwrap().removed.len(), 1);
+}
+
+#[test]
+fn an_upgrade_leaves_the_old_version_for_gc_without_breaking_the_venv() {
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    rig.serve(&dir, &["alpha"]).unwrap();
+    *rig.w.version.lock().unwrap() = "2.0".into();
+    rig.init(&dir).unwrap();
+    let_entries_age();
+
+    let r = rig.engine.gc(&eager()).unwrap();
+    assert_eq!(
+        r.removed.iter().map(|x| x.key.clone()).collect::<Vec<_>>(),
+        vec![key("alpha", "1.0")]
+    );
+    assert_eq!(rig.engine.store().keys().unwrap(), vec![key("alpha", "2.0")]);
+    assert_eq!(read(&dir, &format!("{SP}/alpha/__init__.py")), "version=2.0");
+}
+
+#[test]
+fn ls_reports_who_uses_each_entry_and_what_gc_would_reclaim() {
+    let rig = Rig::new();
+    let a = rig.project("a");
+    rig.serve(&a, &["alpha", "beta"]).unwrap();
+    rig.w.set_specs(&["alpha"]);
+    rig.init(&a).unwrap(); // a drops beta
+    rig.serve(&rig.project("b"), &["alpha"]).unwrap();
+    let_entries_age();
+
+    let rows = rig.engine.list(GcOptions::default().project_ttl).unwrap();
+    let row = |name: &str| rows.iter().find(|r| r.key.name.as_str() == name).unwrap();
+    assert_eq!((row("alpha").used_by, row("alpha").unused), (2, false));
+    assert_eq!((row("beta").used_by, row("beta").unused), (0, true));
+    assert!(row("alpha").bytes > 0);
+}
+
+// ───────────── dead projects ─────────────
+
+/// Treat every vanished project as past its TTL (and entries as past their grace period).
+fn impatient() -> GcOptions {
+    GcOptions {
+        project_ttl: Duration::ZERO,
+        entry_grace: Duration::ZERO,
+        dry_run: false,
+    }
+}
+
+/// Projects `a` (alpha, beta) and `b` (alpha): beta is used only by `a`.
+fn two_projects(rig: &Rig) -> (PathBuf, PathBuf) {
+    let a = rig.project("a");
+    rig.serve(&a, &["alpha", "beta"]).unwrap();
+    let b = rig.project("b");
+    rig.w.set_specs(&[]); // the fake's specs are global; b starts from nothing
+    rig.serve(&b, &["alpha"]).unwrap();
+    let_entries_age();
+    (a, b)
+}
+
+fn project_dirs(rig: &Rig) -> Vec<PathBuf> {
+    rig.engine
+        .registry()
+        .projects()
+        .unwrap()
+        .into_iter()
+        .map(|p| p.project_dir)
+        .collect()
+}
+
+#[test]
+fn a_vanished_project_past_its_ttl_is_forgotten_and_only_its_exclusive_packages_are_reclaimed() {
+    let rig = Rig::new();
+    let (a, b) = two_projects(&rig);
+    fs::remove_dir_all(&a).unwrap();
+
+    let r = rig.engine.gc(&impatient()).unwrap();
+    assert_eq!(
+        r.dead_projects
+            .iter()
+            .map(|p| p.project_dir.clone())
+            .collect::<Vec<_>>(),
+        vec![a]
+    );
+    assert_eq!(
+        r.removed.iter().map(|x| x.key.clone()).collect::<Vec<_>>(),
+        vec![key("beta", "1.0")]
+    );
+    assert_eq!(
+        rig.engine.store().keys().unwrap(),
+        vec![key("alpha", "1.0")],
+        "b still uses alpha"
+    );
+    assert_eq!(project_dirs(&rig), vec![b.clone()]);
+    assert_eq!(read(&b, &format!("{SP}/alpha/__init__.py")), "version=1.0");
+}
+
+#[test]
+fn a_recently_vanished_project_keeps_protecting_its_packages_until_the_ttl_passes() {
+    let rig = Rig::new();
+    let (a, _b) = two_projects(&rig);
+    fs::remove_dir_all(&a).unwrap(); // e.g. an unmounted drive or a folder about to be restored
+
+    let r = rig
+        .engine
+        .gc(&GcOptions {
+            entry_grace: Duration::ZERO,
+            ..GcOptions::default()
+        })
+        .unwrap();
+    assert!(
+        r.dead_projects.is_empty() && r.removed.is_empty(),
+        "still within the 30 day TTL"
+    );
+    assert_eq!(project_dirs(&rig).len(), 2);
+}
+
+#[test]
+fn a_dry_run_reports_dead_projects_without_forgetting_them() {
+    let rig = Rig::new();
+    let (a, _b) = two_projects(&rig);
+    fs::remove_dir_all(&a).unwrap();
+    let r = rig
+        .engine
+        .gc(&GcOptions {
+            dry_run: true,
+            ..impatient()
+        })
+        .unwrap();
+    assert_eq!((r.dead_projects.len(), r.removed.len()), (1, 1));
+    assert_eq!(project_dirs(&rig).len(), 2);
+    assert_eq!(rig.engine.store().keys().unwrap().len(), 2);
+}
+
+#[test]
+fn a_deleted_venv_makes_a_project_dead_even_if_the_project_folder_remains() {
+    let rig = Rig::new();
+    let (a, _b) = two_projects(&rig);
+    fs::remove_dir_all(a.join(".venv")).unwrap();
+    assert!(a.join("pyproject.toml").exists());
+
+    let r = rig.engine.gc(&impatient()).unwrap();
+    assert_eq!(r.dead_projects.len(), 1);
+    assert_eq!(r.removed.len(), 1, "beta, which only the deleted venv used");
+}
+
+#[test]
+fn a_venv_recreated_by_something_else_is_dead_to_cairn_because_it_links_nothing() {
+    let rig = Rig::new();
+    let (a, _b) = two_projects(&rig);
+    fs::remove_dir_all(a.join(".venv/.cairn")).unwrap(); // a plain `uv venv` over the top would do this
+    assert_eq!(rig.engine.gc(&impatient()).unwrap().dead_projects.len(), 1);
+}
+
+#[test]
+fn an_env_whose_receipt_names_another_project_makes_this_record_stale() {
+    let rig = Rig::new();
+    let (a, _b) = two_projects(&rig);
+    let env = EnvRoot(a.join(".venv"));
+    Receipt::new(Some(cairn_core::ProjectId("someone-else".into())))
+        .save(&env)
+        .unwrap();
+    assert_eq!(rig.engine.gc(&impatient()).unwrap().dead_projects.len(), 1);
+}
+
+#[test]
+fn an_unreadable_receipt_counts_as_alive_so_packages_are_never_reclaimed_on_a_guess() {
+    let rig = Rig::new();
+    let (a, _b) = two_projects(&rig);
+    fs::write(a.join(".venv/.cairn/receipt.json"), "{ corrupt").unwrap();
+
+    let r = rig.engine.gc(&impatient()).unwrap();
+    assert!(r.dead_projects.is_empty() && r.removed.is_empty());
+    assert_eq!(rig.engine.store().keys().unwrap().len(), 2);
+}
+
+#[test]
+fn a_project_that_deleted_its_manifest_but_kept_its_venv_is_still_alive() {
+    let rig = Rig::new();
+    let (a, _b) = two_projects(&rig);
+    fs::remove_file(a.join("pyproject.toml")).unwrap();
+    let r = rig.engine.gc(&impatient()).unwrap();
+    assert!(
+        r.dead_projects.is_empty() && r.removed.is_empty(),
+        "the venv still works, so it still counts"
+    );
+}
+
+// ───────────── doctor ─────────────
+
+#[test]
+fn doctor_finds_nothing_wrong_with_a_healthy_setup() {
+    let rig = Rig::new();
+    two_projects(&rig);
+    let r = rig.engine.doctor(false).unwrap();
+    assert_eq!(r.projects_checked, 2);
+    assert!(r.is_healthy(), "{:?}", r.findings);
+}
+
+#[test]
+fn doctor_repairs_registry_drift_from_the_receipt() {
+    let rig = Rig::new();
+    let (a, _b) = two_projects(&rig);
+    let id = rig
+        .engine
+        .registry()
+        .projects()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.project_dir == a)
+        .unwrap()
+        .id;
+    rig.engine
+        .registry()
+        .set_env_contents(&id, &Default::default())
+        .unwrap();
+
+    let looked = rig.engine.doctor(false).unwrap();
+    assert_eq!(looked.findings.len(), 1);
+    assert_eq!(
+        looked.findings[0].kind,
+        FindingKind::RegistryDrift {
+            registry: 0,
+            receipt: 2
+        }
+    );
+    assert!(!looked.findings[0].fixed);
+    assert_eq!(
+        rig.engine.registry().referenced_keys(&id).unwrap().len(),
+        0,
+        "report-only changes nothing"
+    );
+
+    let fixed = rig.engine.doctor(true).unwrap();
+    assert!(fixed.findings[0].fixed && fixed.unresolved() == 0);
+    assert_eq!(rig.engine.registry().referenced_keys(&id).unwrap().len(), 2);
+    assert!(rig.engine.doctor(false).unwrap().is_healthy());
+}
+
+#[test]
+fn doctor_reports_what_it_cannot_fix_and_does_not_touch_it() {
+    let rig = Rig::new();
+    let (a, _b) = two_projects(&rig);
+
+    // a dangling link: a linked file vanished from the venv
+    fs::remove_file(a.join(format!("{SP}/alpha/__init__.py"))).unwrap();
+    let r = rig.engine.doctor(true).unwrap();
+    assert!(matches!(r.findings[0].kind, FindingKind::Dangling(1)));
+    assert_eq!(r.unresolved(), 1);
+
+    // the env disappearing is reported, and the registry row is left for gc
+    fs::remove_dir_all(a.join(".venv")).unwrap();
+    let r = rig.engine.doctor(true).unwrap();
+    assert!(r.findings.iter().any(|f| f.kind == FindingKind::EnvGone && !f.fixed));
+    assert_eq!(rig.engine.registry().projects().unwrap().len(), 2);
+}
+
+#[test]
+fn doctor_reports_an_unreadable_receipt_and_a_package_missing_from_the_store() {
+    let rig = Rig::new();
+    let (a, b) = two_projects(&rig);
+    fs::write(a.join(".venv/.cairn/receipt.json"), "{ corrupt").unwrap();
+
+    let gone = key("alpha", "1.0");
+    cairn_store::force_remove_all(&rig.root.join("home/store/fake/alpha")).unwrap();
+    let r = rig.engine.doctor(false).unwrap();
+    assert!(r
+        .findings
+        .iter()
+        .any(|f| matches!(f.kind, FindingKind::ReceiptUnreadable(_))));
+    assert!(r
+        .findings
+        .iter()
+        .any(|f| f.project.project_dir == b && f.kind == FindingKind::MissingFromStore(vec![gone.clone()])));
+}
+
+// ───────────── import ─────────────
+
+#[test]
+fn import_creates_the_project_from_a_requirements_file() {
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    let req = dir.join("requirements.txt");
+    fs::write(&req, "# deps\nalpha\nbeta\n").unwrap();
+
+    let r = rig.engine.import(&dir, &req, &Options::default(), &Silent).unwrap();
+    assert!(r.manifest_created && r.env_created);
+    assert_eq!(r.total, 2);
+    assert_eq!(read(&dir, &format!("{SP}/beta/__init__.py")), "version=1.0");
+}
+
+#[test]
+fn import_refuses_unsupported_lines_before_creating_anything() {
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    let req = dir.join("requirements.txt");
+    fs::write(&req, "alpha\n-e .\n").unwrap();
+
+    let err = rig.engine.import(&dir, &req, &Options::default(), &Silent).unwrap_err();
+    assert!(matches!(err, EngineError::Requirements(_)), "{err}");
+    assert!(!dir.join("pyproject.toml").exists() && !dir.join(".venv").exists());
+
+    fs::write(&req, "# nothing\n").unwrap();
+    let err = rig.engine.import(&dir, &req, &Options::default(), &Silent).unwrap_err();
+    assert!(err.to_string().contains("no requirements"), "{err}");
+}
+
+// ───────────── conflict proposals ─────────────
+
+/// A project whose resolve conflicts until the manifest says `alpha>=2`.
+fn conflicted(rig: &Rig) -> (PathBuf, String) {
+    let dir = rig.project("app");
+    rig.serve(&dir, &["alpha"]).unwrap();
+    let before = fs::read_to_string(dir.join("pyproject.toml")).unwrap();
+    *rig.w.fix.lock().unwrap() = Some("alpha>=2".into());
+    (dir, before)
+}
+
+#[test]
+fn by_default_a_conflict_is_an_error_and_the_manifest_is_untouched() {
+    let rig = Rig::new_with(|e| e.with_decider(Box::new(AbortDecider)));
+    let (dir, before) = conflicted(&rig);
+    let err = rig.init(&dir).unwrap_err();
+    assert!(
+        matches!(err, EngineError::Resolve(cairn_core::ResolveError::Conflict(_))),
+        "{err}"
+    );
+    assert_eq!(fs::read_to_string(dir.join("pyproject.toml")).unwrap(), before);
+}
+
+#[test]
+fn an_accepted_proposal_edits_the_manifest_resolves_again_and_is_audited() {
+    let audit = std::env::temp_dir().join(format!("cairn-audit-{}-accept", std::process::id()));
+    let _ = fs::remove_file(&audit);
+    let a2 = audit.clone();
+    let rig = Rig::new_with(move |e| {
+        e.with_decider(Box::new(AutoDecider))
+            .with_audit(Box::new(FileAuditLog::new(a2)))
+    });
+    let (dir, before) = conflicted(&rig);
+
+    // (the fake treats each spec as a package name, so the applied spec shows up as one more package)
+    let r = rig.init(&dir).unwrap();
+    assert_eq!(r.total, 2);
+    let after = fs::read_to_string(dir.join("pyproject.toml")).unwrap();
+    assert_eq!(after, format!("{before}# added alpha>=2\n"));
+
+    let log = fs::read_to_string(&audit).unwrap();
+    let _ = fs::remove_file(&audit);
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(
+        log.contains("proposal-applied\talpha>=2 (alpha must be at least 2)"),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_declined_proposal_is_audited_and_changes_nothing() {
+    struct Declines;
+    impl cairn_core::Decider for Declines {
+        fn decide(&self, c: &cairn_core::Conflict, ps: &[cairn_core::Proposal]) -> cairn_core::Decision {
+            assert_eq!(c.explanation, "alpha is pinned too low");
+            assert_eq!(ps.len(), 1);
+            cairn_core::Decision::Abort
+        }
+    }
+    let audit = std::env::temp_dir().join(format!("cairn-audit-{}-decline", std::process::id()));
+    let _ = fs::remove_file(&audit);
+    let a2 = audit.clone();
+    let rig = Rig::new_with(move |e| {
+        e.with_decider(Box::new(Declines))
+            .with_audit(Box::new(FileAuditLog::new(a2)))
+    });
+    let (dir, before) = conflicted(&rig);
+
+    assert!(rig.init(&dir).is_err());
+    assert_eq!(fs::read_to_string(dir.join("pyproject.toml")).unwrap(), before);
+    let log = fs::read_to_string(&audit).unwrap();
+    let _ = fs::remove_file(&audit);
+    assert!(log.contains("proposal-rejected\talpha>=2"), "{log}");
+    assert!(!log.contains("proposal-applied"), "{log}");
+}
+
+#[test]
+fn a_fix_that_never_works_gives_up_after_the_round_limit_and_restores_the_manifest() {
+    let rig = Rig::new_with(|e| e.with_decider(Box::new(AutoDecider)));
+    let (dir, before) = conflicted(&rig);
+    *rig.w.fix.lock().unwrap() = Some("alpha>=3".into()); // the proposals offer >=2, which never satisfies this
+
+    let err = rig.init(&dir).unwrap_err();
+    assert!(
+        matches!(err, EngineError::Resolve(cairn_core::ResolveError::Conflict(_))),
+        "{err}"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("pyproject.toml")).unwrap(),
+        before,
+        "every edit made while trying is undone"
+    );
 }

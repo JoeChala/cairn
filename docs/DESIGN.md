@@ -90,6 +90,42 @@ execute -> update registry.
 - `serve` without a `pyproject.toml` creates a minimal one (`uv init --bare`) instead of keeping a
   hidden list of packages: state stays declarative and `cairn init` works on the folder later.
 
+## GC and `ls` in practice (`cairn-engine`)
+- Runs under the **exclusive** store lock. A running `init`/`serve` holds the shared lock until its
+  registry update, so GC waits for it and can never see a half-recorded install.
+- A live project's references are the **union of the registry and its env receipt**. The registry is a
+  derived index; if it lags (e.g. a crash between linking and recording) GC still keeps what the venv links.
+- Link-count lookups that fail count as "heavily linked", never "unlinked". `plan_gc` treats the kernel
+  link count as a veto only, so symlink/copy environments rely on the registry and receipt.
+- Liveness (`env_is_live` in `gc.rs`) is decided from the environment's **receipt**, not the manifest:
+  no receipt means nothing links into the store any more (dead); a receipt naming a different project means
+  the path was reused (dead); an unreadable receipt means "cannot tell" (alive, so a guess never reclaims
+  packages); otherwise alive. A user who deleted `pyproject.toml` but kept `.venv` still has a working
+  environment. `plan_gc` calls a project dead only if liveness is false *and* it has been unseen longer
+  than the TTL, so a wrong "dead" is softened by the TTL while a wrong "alive" only delays reclamation.
+- GC never touches a venv on disk and never deletes a user's project directory.
+
+## `doctor`, `import` and conflict proposals (`cairn-engine`)
+- **`doctor`** compares the registry (a derived index) with each environment's receipt (the truth), under
+  the exclusive store lock. It reports registry drift, vanished or reused environments, unreadable
+  receipts, dangling links and packages missing from the store. `--fix` repairs only what needs no
+  resolving or downloading (registry rows); everything else is reported with the command that fixes it.
+  It exits non-zero while problems remain, so it can gate scripts.
+- **`import`** parses a requirements file into specifiers and calls `serve`, so manifest creation,
+  rollback and linking stay in one code path. Unsupported lines (`-e`, URLs, VCS, `name @ url`, `-c`,
+  index options) are all reported with line numbers rather than silently dropped.
+- **Conflict proposals.** `Ecosystem::propose` turns a resolver conflict into manifest edits; a `Decider`
+  chooses (`AbortDecider` by default, `AutoDecider` for `--auto`, a prompt in the CLI when stdin is a
+  terminal); the engine applies the choice through the normal editor and resolves again, at most
+  `MAX_ROUNDS` times. Guarantees: nothing changes without a decision, and a failed attempt restores the
+  manifest and lock file byte for byte. Every decision goes to an append-only `audit.log`
+  (`<unix-seconds> TAB kind TAB detail`), which also records each store entry `gc` removes.
+- The Python strategy handles the most common conflict, a direct pin clashing with a dependency,
+  by reading uv's own sentence ("Because X depends on P>=2.5 and your project depends on P==2.0") and
+  proposing to replace the project's entry with the dependency's constraint. This was checked against
+  real uv: a bare `uv add P` cannot fix it (uv resolves the whole manifest first), replacing the pin can.
+  Conflicts in any other shape produce no proposal and are reported as before.
+
 ## Known limitations
 - A failed `init` (e.g. a conflict) leaves the freshly created, empty `.venv` behind; the next run reuses it.
 - Moving a project directory keeps its identity (the id lives in the receipt) and the registry follows it,
@@ -97,8 +133,14 @@ execute -> update registry.
 - Pure-Python packages are shared across interpreter versions; binary ones are per interpreter tag.
 - Packages from VCS, local directories or direct archives are rejected with a clear error.
 - Fetching is sequential: one `uv` call per missing package.
+- Conflict proposals are parsed from uv's prose, so a change in uv's wording degrades to "no proposal"
+  (the plain error), never to a wrong edit. Conflicts raised while *adding* packages in `serve` are
+  reported but not proposed on, because the new spec is not in the manifest yet.
+- `doctor` cannot discover environments the registry never recorded; there is no filesystem-wide scan.
+- Only plain requirements files import; see above for what is rejected.
 
 ## Next
-1. `cairn gc` / `cairn ls --unused` using `plan_gc` and the registry.
-2. Conflict proposals (`ConflictStrategy` + `Decider` + `AuditLog`).
-3. `cairn import requirements.txt` and `cairn doctor` (registry rebuild from receipts).
+1. Cargo support (the `Ecosystem` trait is the seam; nothing in the engine is Python-specific except the
+   lock-file name used when restoring a manifest).
+2. Parallel fetching.
+3. More conflict shapes (transitive-vs-transitive, `requires-python`).

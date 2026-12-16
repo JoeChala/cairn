@@ -16,14 +16,24 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use cairn_core::{
-    plan, EcoError, Ecosystem, EnvOpts, EnvRoot, FetchError, LinkError, LinkMode, Linker, ManifestRef, ProjectId,
-    ProjectOpts, ProjectRecord, Registry, RegistryError, ResolveError, ResolveHints, Step, Store, StoreError, StoreKey,
+    plan, AuditLog, Decider, EcoError, Ecosystem, EnvOpts, EnvRoot, FetchError, LinkError, LinkMode, Linker,
+    ManifestRef, ProjectId, ProjectOpts, ProjectRecord, Registry, RegistryError, ResolveError, ResolveHints, Step,
+    Store, StoreError, StoreKey,
 };
 use cairn_link::receipt::Receipt;
 use cairn_link::FsLinker;
 use cairn_python::PythonEcosystem;
 use cairn_registry::SqliteRegistry;
 use cairn_store::FsStore;
+
+mod conflict;
+pub use conflict::{change_spec, AbortDecider, AutoDecider, FileAuditLog, NoAudit, MAX_ROUNDS};
+mod doctor;
+pub use doctor::{DoctorReport, Finding, FindingKind};
+mod gc;
+mod import;
+pub use gc::{EntryInfo, GcOptions, GcReport, RemovedEntry};
+pub use import::parse_requirements_file;
 
 pub const ENV_DIR: &str = ".venv";
 
@@ -50,6 +60,9 @@ impl Paths {
     }
     pub fn registry_path(&self) -> PathBuf {
         self.home.join("registry.db")
+    }
+    pub fn audit_path(&self) -> PathBuf {
+        self.home.join("audit.log")
     }
 }
 
@@ -81,9 +94,20 @@ pub enum Event<'a> {
     Adding(&'a [String]),
     CreatedEnv(&'a Path),
     Resolving,
-    Unlinking { name: &'a str, version: &'a str },
-    Fetching { name: &'a str, version: &'a str },
-    Linking { name: &'a str, version: &'a str },
+    Unlinking {
+        name: &'a str,
+        version: &'a str,
+    },
+    Fetching {
+        name: &'a str,
+        version: &'a str,
+    },
+    Linking {
+        name: &'a str,
+        version: &'a str,
+    },
+    /// A conflict proposal was chosen and written to the manifest.
+    ApplyingProposal(&'a str),
 }
 
 pub trait Reporter {
@@ -127,6 +151,7 @@ pub enum EngineError {
     Store(StoreError),
     Link(LinkError),
     Registry(RegistryError),
+    Requirements(String),
     Io(String),
 }
 
@@ -155,7 +180,13 @@ impl fmt::Display for EngineError {
             ),
             Self::Eco(e) => write!(f, "{}", e.0),
             Self::Resolve(e) => match e {
-                ResolveError::Conflict(c) => write!(f, "the requirements conflict:\n{}", c.explanation),
+                ResolveError::Conflict(c) => {
+                    write!(
+                        f,
+                        "the requirements conflict:\n{}",
+                        c.explanation.trim_start_matches("error: ")
+                    )
+                }
                 ResolveError::NoCompatibleArtifact { name, detail } => {
                     write!(f, "no installable release of `{}` was found:\n{detail}", name.as_str())
                 }
@@ -170,6 +201,7 @@ impl fmt::Display for EngineError {
             Self::Store(e) => write!(f, "store: {}", e.0),
             Self::Link(e) => write!(f, "link: {}", e.0),
             Self::Registry(e) => write!(f, "registry: {}", e.0),
+            Self::Requirements(m) => write!(f, "{m}"),
             Self::Io(m) => write!(f, "{m}"),
         }
     }
@@ -188,6 +220,8 @@ pub struct Engine {
     store: Box<dyn Store>,
     linker: Box<dyn Linker>,
     registry: Box<dyn Registry>,
+    decider: Box<dyn Decider>,
+    audit: Box<dyn AuditLog>,
 }
 
 impl Engine {
@@ -202,6 +236,8 @@ impl Engine {
             store,
             linker,
             registry,
+            decider: Box::new(AbortDecider),
+            audit: Box::new(NoAudit),
         }
     }
 
@@ -214,7 +250,8 @@ impl Engine {
             Box::new(FsStore::open(paths.store_dir())?),
             Box::new(FsLinker::default()),
             Box::new(SqliteRegistry::open(paths.registry_path())?),
-        ))
+        )
+        .with_audit(Box::new(FileAuditLog::new(paths.audit_path()))))
     }
 
     pub fn registry(&self) -> &dyn Registry {
@@ -330,14 +367,19 @@ impl Engine {
 
         // 4. Resolve.
         rep.event(Event::Resolving);
-        let requirements = eco.read_requirements(manifest)?;
-        let desired = eco.resolver().resolve(
-            &requirements,
+        let desired = self.resolve_with_proposals(
+            eco,
+            manifest,
+            &ProjectOpts {
+                interpreter: opts.python.clone(),
+                offline: opts.offline,
+            },
             &ResolveHints {
                 prefer_locked: None,
                 offline: opts.offline,
                 env: Some(env.clone()),
             },
+            rep,
         )?;
 
         // 5. Plan. Validation is what makes the plan executable.

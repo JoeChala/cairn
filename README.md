@@ -5,9 +5,9 @@
 **A shared-store dependency manager.** Download each package once, keep it in one
 immutable store, and give every project a `.venv` that links into it.
 
-> **Status: early development.** `cairn init` and `cairn serve` work for Python projects
-> (resolution and downloads are delegated to [`uv`](https://github.com/astral-sh/uv)).
-> Garbage collection, `requirements.txt` import, conflict proposals and Cargo support are not built yet.
+> **Status: Python support is complete; Cargo is not started.** `init`, `serve`, `import`, `ls`, `gc`
+> and `doctor` work for Python projects (resolution and downloads are delegated to
+> [`uv`](https://github.com/astral-sh/uv)). Pre-1.0: expect rough edges.
 
 ## Why
 
@@ -54,6 +54,10 @@ The design is explained in [docs/DESIGN.md](docs/DESIGN.md).
 ```bash
 cairn serve requests "flask>=3"   # no pyproject.toml? one is created. Adds the packages and builds .venv
 cairn init                        # pyproject.toml already here? build .venv from it
+cairn import requirements.txt     # start a project from an existing requirements file
+cairn ls --unused                 # what could be reclaimed?
+cairn gc --dry-run                # what would be removed?
+cairn doctor                      # does the registry match reality?
 ```
 
 - **`cairn init`** sets up `.venv` for the `pyproject.toml` in the current folder (it fails with a
@@ -63,12 +67,36 @@ cairn init                        # pyproject.toml already here? build .venv fro
   minimal one, so the project stays reproducible (`uv.lock` is written next to it). If the very
   first `serve` fails, nothing is left behind. Without package names it behaves like `init`.
 - Options: `--python 3.12` (or a path), `--link-mode hardlink|symlink|copy`, `--offline`,
-  `-C <dir>`, `--lang python`.
+  `-C <dir>`, `--lang python`, `--auto` (see conflicts below).
 - Data lives in `$CAIRN_HOME`, else `$XDG_DATA_HOME/cairn`, else `~/.local/share/cairn`
   (the `store/` and `registry.db`). Keep your projects on the same filesystem as this folder to
   get hardlinks; otherwise cairn falls back to symlinks and tells you so.
 
-Planned, not built yet: `import requirements.txt`, `ls --unused`, `gc`, `doctor`.
+- **`cairn ls [--unused]`** lists the shared store: each package version, its size and how many live
+  projects use it. `--unused` shows what `gc` could reclaim.
+- **`cairn gc [--dry-run]`** removes store entries that nothing references and forgets projects whose
+  environment is gone. An entry is removed only if no project references it (registry *and* the venv's
+  own receipt), no virtualenv still hardlinks it, and it is older than `--grace-hours` (default 24).
+  A vanished project keeps protecting its packages for `--ttl-days` (default 30). Always try
+  `--dry-run` first.
+
+- **`cairn import <file>`** creates the project from a requirements file: specifiers with markers,
+  comments, continuation lines, `--hash=` and `-r` includes. Anything cairn cannot honour (`-e`, URLs,
+  VCS references, `-c`, index options) is refused up front, every line listed, so the result never silently
+  differs from the file.
+- **`cairn doctor [--fix]`** compares the registry with what is really in each environment and reports
+  drift, vanished environments, unreadable receipts, dangling links and packages missing from the store.
+  `--fix` repairs the registry; the rest is reported with the command that fixes it. Exits 1 while
+  problems remain.
+
+### Conflicts
+
+When resolution fails because a pin in your `pyproject.toml` clashes with what a dependency needs,
+cairn reads uv's explanation and proposes the edit, for example replacing `idna==2.0` with `idna>=2.5`
+because `requests==2.31.0` needs it. On a terminal it asks; with `--auto` it applies the first proposal;
+in a script without `--auto` it only reports the conflict and edits nothing. If the attempt fails, your
+`pyproject.toml` and `uv.lock` are restored exactly. Decisions are appended to `audit.log` in the data
+folder. Conflicts in other shapes are reported as uv's plain error.
 
 ## Project layout
 
@@ -81,10 +109,10 @@ database sits behind a trait.
 | [`cairn-store`](crates/cairn-store) | Filesystem `Store`: staged, atomic, read-only entries; `flock` locking | done |
 | [`cairn-link`](crates/cairn-link) | Filesystem `Linker` and the per-environment `Receipt` | done |
 | [`cairn-python`](crates/cairn-python) | Python ecosystem: `uv`-backed resolver, fetcher and manifest editor; how a package maps onto a venv | done |
-| [`cairn-engine`](crates/cairn-engine) | Orchestration: `init`, `serve`, the reconcile loop, project locking | done |
-| [`cairn-cli`](crates/cairn-cli) | The `cairn` binary (published as the `cairn-pm` crate) | `init`, `serve` |
+| [`cairn-engine`](crates/cairn-engine) | Orchestration: `init`, `serve`, `import`, `gc`, `ls`, `doctor`, conflict proposals, locking | done |
+| [`cairn-cli`](crates/cairn-cli) | The `cairn` binary (published as the `cairn-pm` crate) | done |
 | [`cairn-registry`](crates/cairn-registry) | SQLite index of projects and the store entries they use | done |
-| conflict proposals, `gc`, `doctor`, `import` | See the roadmap | planned |
+| Cargo ecosystem | See the roadmap | planned |
 
 ## Building and testing
 
@@ -127,8 +155,8 @@ cargo test -p cairn-engine --test e2e -- --ignored
 
 ## Roadmap
 
-1. `cairn gc` and `cairn ls --unused`: dead-project detection and reclaiming the store.
-2. Conflict proposals: structured fixes for resolution failures, applied interactively or with `--auto`,
-   with an audit log.
-3. `cairn import requirements.txt`, and `cairn doctor` (rebuild the registry from the receipts).
-4. Cargo support.
+1. Cargo support, behind the same `Ecosystem` trait.
+2. Parallel fetching.
+3. More conflict shapes (transitive against transitive, `requires-python`).
+
+Known limitations are listed in [docs/DESIGN.md](docs/DESIGN.md).
