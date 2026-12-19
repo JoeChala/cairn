@@ -141,6 +141,8 @@ pub trait Fetcher: Send + Sync {
 pub struct ProjectOpts {
     pub interpreter: Option<String>,
     pub offline: bool,
+    /// Dependency group that `add` and `remove` act on (Python: `--group dev`); `None` = the main dependencies.
+    pub group: Option<String>,
 }
 
 /// Creating and editing the manifest (Python: delegated to `uv init` / `uv add`).
@@ -149,6 +151,10 @@ pub trait ManifestEditor: Send + Sync {
     fn create(&self, dir: &Path, opts: &ProjectOpts) -> Result<ManifestRef, EcoError>;
     /// Adds requirements and updates the lock. Does not install anything.
     fn add(&self, m: &ManifestRef, specs: &[String], opts: &ProjectOpts) -> Result<(), ResolveError>;
+    /// Removes requirements by name and updates the lock. Does not touch any environment.
+    fn remove(&self, m: &ManifestRef, names: &[String], opts: &ProjectOpts) -> Result<(), ResolveError>;
+    /// Re-resolves to the newest allowed versions: the named packages, or all when `names` is empty.
+    fn upgrade(&self, m: &ManifestRef, names: &[String], opts: &ProjectOpts) -> Result<(), ResolveError>;
 }
 
 // What to put where. The ecosystem *describes*, the core *executes* (pure policy vs. mechanics).
@@ -174,21 +180,12 @@ pub struct Materialization {
     pub actions: Vec<FileAction>,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct EnvState {
-    pub id: Option<ProjectId>,
-    pub installed: BTreeSet<StoreKey>,
-    pub dangling: Vec<PathBuf>,
-}
-
 pub struct EnvOpts {
     pub interpreter: Option<String>,
 }
 pub trait EnvLayout: Send + Sync {
     fn create(&self, root: &EnvRoot, opts: &EnvOpts) -> Result<(), EcoError>; // python: `uv venv`
     fn materialize(&self, env: &EnvRoot, art: &StoredArtifact) -> Result<Materialization, EcoError>;
-    /// Ground truth for one env: reads the cairn receipt, verifies links exist.
-    fn scan(&self, root: &EnvRoot) -> Result<EnvState, EcoError>;
 }
 
 // ───────────── PORT 2: Store (immutable, content-addressed-ish) ─────────────
@@ -243,6 +240,9 @@ pub trait Store: Send + Sync {
     fn commit(&self, s: Staging, _l: &SharedLock) -> Result<StoredArtifact, StoreError>;
     /// Deleting requires proof of exclusivity.
     fn remove(&self, key: &StoreKey, _l: &ExclusiveLock) -> Result<(), StoreError>;
+    /// Deletes every unfinished insert. Needs the exclusive lock because that proves none is running
+    /// (inserting holds the shared one), so whatever is left was abandoned by a crashed process.
+    fn clear_staging(&self, _l: &ExclusiveLock) -> Result<(), StoreError>;
     /// Sum of extra hardlinks (st_nlink - 1) over the entry's files; `None` if the entry is missing.
     /// Only meaningful for hardlink-mode envs: 0 proves nothing for symlink/copy envs, so GC
     /// treats it as a second signal that can only *veto* deletion, never authorise it alone.
@@ -293,7 +293,6 @@ pub struct ProjectRecord {
 pub trait Registry: Send + Sync {
     fn upsert_project(&self, p: &ProjectRecord) -> Result<(), RegistryError>;
     fn set_env_contents(&self, id: &ProjectId, keys: &BTreeSet<StoreKey>) -> Result<(), RegistryError>;
-    fn touch(&self, id: &ProjectId) -> Result<(), RegistryError>;
     fn projects(&self) -> Result<Vec<ProjectRecord>, RegistryError>;
     fn referenced_keys(&self, id: &ProjectId) -> Result<BTreeSet<StoreKey>, RegistryError>;
     fn forget(&self, id: &ProjectId) -> Result<(), RegistryError>;
@@ -372,9 +371,6 @@ impl Plan<Draft> {
             _s: PhantomData,
         })
     }
-}
-/// The executor only accepts `Plan<Validated>`.
-pub fn execute(_p: &Plan<Validated>) { /* orchestration lives in cairn-engine */
 }
 
 // ───────────── Pure GC planner ─────────────

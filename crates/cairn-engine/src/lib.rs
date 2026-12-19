@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use cairn_core::{
     plan, AuditLog, Decider, EcoError, Ecosystem, EnvOpts, EnvRoot, FetchError, LinkError, LinkMode, Linker,
@@ -26,6 +26,8 @@ use cairn_python::PythonEcosystem;
 use cairn_registry::SqliteRegistry;
 use cairn_store::FsStore;
 
+mod adopt;
+pub use adopt::{AdoptEntry, AdoptOptions, AdoptOutcome, BACKUP_DIR};
 mod conflict;
 pub use conflict::{change_spec, AbortDecider, AutoDecider, FileAuditLog, NoAudit, MAX_ROUNDS};
 mod doctor;
@@ -74,6 +76,8 @@ pub struct Options {
     pub python: Option<String>,
     pub link_mode: LinkMode,
     pub offline: bool,
+    /// Dependency group for `serve` and `remove` (`--dev` / `--group`); `None` = the main dependencies.
+    pub group: Option<String>,
 }
 
 impl Default for Options {
@@ -83,6 +87,7 @@ impl Default for Options {
             python: None,
             link_mode: LinkMode::Hardlink,
             offline: false,
+            group: None,
         }
     }
 }
@@ -98,9 +103,21 @@ pub enum Event<'a> {
         name: &'a str,
         version: &'a str,
     },
+    /// A download starts. `n` of `of` counts only the downloads this run needs.
     Fetching {
         name: &'a str,
         version: &'a str,
+        n: usize,
+        of: usize,
+    },
+    /// The download finished and the entry is in the store.
+    Fetched {
+        name: &'a str,
+        version: &'a str,
+        n: usize,
+        of: usize,
+        bytes: u64,
+        elapsed: Duration,
     },
     Linking {
         name: &'a str,
@@ -108,6 +125,10 @@ pub enum Event<'a> {
     },
     /// A conflict proposal was chosen and written to the manifest.
     ApplyingProposal(&'a str),
+    /// `adopt` moves on to the next project.
+    Adopting(&'a Path),
+    Removing(&'a [String]),
+    Upgrading(&'a [String]),
 }
 
 pub trait Reporter {
@@ -144,6 +165,11 @@ pub enum EngineError {
     NothingToServe,
     UnsupportedLanguage(String),
     NotAnEnvironment(PathBuf),
+    /// A virtualenv cairn did not make, already holding packages: linking into it would mix two installers.
+    ForeignEnvironment {
+        path: PathBuf,
+        packages: usize,
+    },
     Busy(PathBuf),
     Eco(EcoError),
     Resolve(ResolveError),
@@ -168,6 +194,14 @@ impl fmt::Display for EngineError {
                 "nothing to serve: name at least one package, or run in a directory that has a pyproject.toml"
             ),
             Self::UnsupportedLanguage(l) => write!(f, "language `{l}` is not supported yet (only python)"),
+            Self::ForeignEnvironment { path, packages } => write!(
+                f,
+                "{} already has {packages} package{} installed by something other than cairn; linking into it would mix \
+                 the two.\n  With a pyproject.toml here: run `cairn adopt .` (the old venv is kept as .venv.pre-cairn).\n  \
+                 Without one: run `mv .venv .venv.pre-cairn` and then your cairn command again.",
+                path.display(),
+                if *packages == 1 { "" } else { "s" }
+            ),
             Self::NotAnEnvironment(p) => write!(
                 f,
                 "{} exists but is not a virtualenv; move it away or remove it",
@@ -279,10 +313,12 @@ impl Engine {
         rep: &dyn Reporter,
     ) -> Result<Report, EngineError> {
         let dir = abs(dir)?;
+        refuse_foreign_env(&EnvRoot(dir.join(ENV_DIR)))?; // before a manifest is created for nothing
         let eco = self.ecosystem_for(&dir, opts.lang.as_deref())?;
         let popts = ProjectOpts {
             interpreter: opts.python.clone(),
             offline: opts.offline,
+            group: opts.group.clone(),
         };
 
         let (manifest, created) = match eco.detect(&dir) {
@@ -307,6 +343,71 @@ impl Engine {
             }
         }
         self.sync(&dir, eco, &manifest, created, opts, rep)
+    }
+
+    /// `cairn remove <packages>`: take packages out of the manifest, then bring the environment in line.
+    pub fn remove(
+        &self,
+        dir: &Path,
+        names: &[String],
+        opts: &Options,
+        rep: &dyn Reporter,
+    ) -> Result<Report, EngineError> {
+        let (dir, eco, manifest, popts) = self.existing_project(dir, opts)?;
+        rep.event(Event::Removing(names));
+        eco.editor().remove(&manifest, names, &popts)?;
+        self.sync(&dir, eco, &manifest, false, opts, rep)
+    }
+
+    /// `cairn upgrade [packages]`: newest allowed versions of the named packages (all if none named).
+    pub fn upgrade(
+        &self,
+        dir: &Path,
+        names: &[String],
+        opts: &Options,
+        rep: &dyn Reporter,
+    ) -> Result<Report, EngineError> {
+        let (dir, eco, manifest, popts) = self.existing_project(dir, opts)?;
+        rep.event(Event::Upgrading(names));
+        eco.editor().upgrade(&manifest, names, &popts)?;
+        self.sync(&dir, eco, &manifest, false, opts, rep)
+    }
+
+    /// `cairn export`: what is installed in this project's environment, pinned, one per line.
+    /// Read from the receipt, so it needs no network and shows exactly what is linked.
+    pub fn export(&self, dir: &Path) -> Result<Vec<String>, EngineError> {
+        let env = EnvRoot(abs(dir)?.join(ENV_DIR));
+        let receipt = Receipt::load(&env)?;
+        if receipt.project_id.is_none() {
+            return Err(EngineError::Io(format!(
+                "no cairn environment in {}; run `cairn init` first",
+                env.0.display()
+            )));
+        }
+        // shortcut: the `name==version` form is Python's; make this an Ecosystem method with the second ecosystem.
+        Ok(receipt
+            .installed()
+            .iter()
+            .map(|k| format!("{}=={}", k.name.as_str(), k.version))
+            .collect())
+    }
+
+    /// The common start of `remove` and `upgrade`: a project that already has a manifest and a usable venv.
+    fn existing_project(
+        &self,
+        dir: &Path,
+        opts: &Options,
+    ) -> Result<(PathBuf, &dyn Ecosystem, ManifestRef, ProjectOpts), EngineError> {
+        let dir = abs(dir)?;
+        refuse_foreign_env(&EnvRoot(dir.join(ENV_DIR)))?;
+        let eco = self.ecosystem_for(&dir, opts.lang.as_deref())?;
+        let manifest = eco.detect(&dir).ok_or_else(|| EngineError::NoManifest(dir.clone()))?;
+        let popts = ProjectOpts {
+            interpreter: opts.python.clone(),
+            offline: opts.offline,
+            group: opts.group.clone(),
+        };
+        Ok((dir, eco, manifest, popts))
     }
 
     fn ecosystem_for(&self, dir: &Path, lang: Option<&str>) -> Result<&dyn Ecosystem, EngineError> {
@@ -352,6 +453,7 @@ impl Engine {
             rep.event(Event::CreatedEnv(&env.0));
             env_created = true;
         }
+        refuse_foreign_env(&env)?;
 
         // 2. One cairn per project at a time.
         let _project_lock = lock_project(&env)?;
@@ -373,6 +475,7 @@ impl Engine {
             &ProjectOpts {
                 interpreter: opts.python.clone(),
                 offline: opts.offline,
+                group: None, // resolving reads the manifest as it is
             },
             &ResolveHints {
                 prefer_locked: None,
@@ -382,13 +485,21 @@ impl Engine {
             rep,
         )?;
 
-        // 5. Plan. Validation is what makes the plan executable.
+        // 5. Take the shared store lock *before* planning and hold it until the registry is updated:
+        //    GC takes the exclusive lock, so it can neither remove an entry the plan counts on nor
+        //    observe links the registry does not know about yet.
+        let shared = self.store.lock_shared()?;
+
+        // Heal first: an entry whose files vanished would otherwise look "installed" and never be planned again.
+        for key in receipt.broken(&env) {
+            if let Some(outcome) = receipt.take(&key) {
+                let _ = self.linker.remove(&env, &outcome); // what is left of it; missing files are fine
+            }
+        }
+
+        // 6. Plan. Validation is what makes the plan executable.
         let installed = receipt.installed();
         let plan = plan(&desired, &installed, &|k| self.store.get(k).is_some()).validate(eco, &desired)?;
-
-        // 6. Execute under the shared store lock, held until the registry is updated: GC takes
-        //    the exclusive lock, so it can never observe links the registry does not know about.
-        let shared = self.store.lock_shared()?;
         let mut report = Report {
             project_id: id.clone(),
             env: env.clone(),
@@ -401,6 +512,7 @@ impl Engine {
             modes: Vec::new(),
         };
 
+        let fetches = plan.steps.iter().filter(|s| matches!(s, Step::Fetch(_))).count();
         let run = (|| -> Result<(), EngineError> {
             for step in &plan.steps {
                 match step {
@@ -416,14 +528,27 @@ impl Engine {
                         report.unlinked += 1;
                     }
                     Step::Fetch(pkg) => {
+                        let (name, version) = (pkg.key.name.as_str(), pkg.key.version.as_str());
+                        let n = report.fetched + 1;
                         rep.event(Event::Fetching {
-                            name: pkg.key.name.as_str(),
-                            version: &pkg.key.version,
+                            name,
+                            version,
+                            n,
+                            of: fetches,
                         });
+                        let started = Instant::now();
                         let staging = self.store.stage(&pkg.key, &shared)?;
                         eco.fetcher().fetch(pkg, &env, &staging.path)?;
                         self.store.commit(staging, &shared)?; // a failed fetch drops `staging`: nothing is left behind
                         report.fetched += 1;
+                        rep.event(Event::Fetched {
+                            name,
+                            version,
+                            n,
+                            of: fetches,
+                            bytes: self.store.get(&pkg.key).map_or(0, |a| gc::tree_size(&a.root)),
+                            elapsed: started.elapsed(),
+                        });
                     }
                     Step::Link(key) => {
                         rep.event(Event::Linking {
@@ -477,6 +602,46 @@ impl Engine {
         self.registry.set_env_contents(id, keys)?;
         Ok(())
     }
+}
+
+/// A venv with packages in it that cairn did not put there: refuse before touching anything.
+fn refuse_foreign_env(env: &EnvRoot) -> Result<(), EngineError> {
+    if env.0.join("pyvenv.cfg").is_file() && !Receipt::path(env).is_file() {
+        let packages = foreign_packages(&env.0);
+        if packages > 0 {
+            return Err(EngineError::ForeignEnvironment {
+                path: env.0.clone(),
+                packages,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// How many packages `env` holds, ignoring the tooling every `python -m venv` ships with.
+/// A rough count from the `*.dist-info` / `*.egg-info` folders in `lib/python*/site-packages`.
+fn foreign_packages(env: &Path) -> usize {
+    const TOOLING: [&str; 4] = ["pip", "setuptools", "wheel", "pkg_resources"];
+    let Ok(lib) = fs::read_dir(env.join("lib")) else {
+        return 0;
+    };
+    lib.filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("python"))
+        .filter_map(|e| fs::read_dir(e.path().join("site-packages")).ok())
+        .flat_map(|rd| rd.filter_map(Result::ok))
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let stem = name
+                .strip_suffix(".dist-info")
+                .or_else(|| name.strip_suffix(".egg-info"))?;
+            let pkg = stem
+                .rsplit_once('-')
+                .map_or(stem, |(n, _)| n)
+                .to_lowercase()
+                .replace('-', "_");
+            (!TOOLING.contains(&pkg.as_str())).then_some(())
+        })
+        .count()
 }
 
 fn abs(p: &Path) -> Result<PathBuf, EngineError> {

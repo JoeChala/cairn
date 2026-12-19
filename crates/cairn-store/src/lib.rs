@@ -177,6 +177,15 @@ impl Store for FsStore {
         Ok(())
     }
 
+    fn clear_staging(&self, _l: &ExclusiveLock) -> Result<(), StoreError> {
+        let dir = self.root.join(STAGING_DIR);
+        for entry in fs::read_dir(&dir).map_err(|e| io_err("read staging dir", &dir, e))? {
+            let path = entry.map_err(|e| io_err("read staging dir", &dir, e))?.path();
+            force_remove_all(&path).map_err(|e| io_err("remove abandoned staging", &path, e))?;
+        }
+        Ok(())
+    }
+
     /// Sum of `st_nlink - 1` over all files. Only meaningful for hardlink-mode environments:
     /// `0` proves nothing for symlink or copy environments, where the registry is the only signal.
     fn external_links(&self, key: &StoreKey) -> Result<Option<u64>, StoreError> {

@@ -100,6 +100,9 @@ impl Engine {
             entry_grace: opts.entry_grace,
         };
         let a = self.analyse(&policy)?;
+        if !opts.dry_run {
+            self.store.clear_staging(&excl)?; // leftovers of installs that were killed mid-download
+        }
 
         let removed: Vec<RemovedEntry> = a
             .removable
@@ -246,7 +249,7 @@ fn env_is_live(p: &ProjectRecord) -> bool {
     }
 }
 
-fn tree_size(path: &Path) -> u64 {
+pub(crate) fn tree_size(path: &Path) -> u64 {
     let Ok(md) = fs::symlink_metadata(path) else { return 0 };
     if md.is_file() {
         return md.len();

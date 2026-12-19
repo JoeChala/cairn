@@ -470,11 +470,9 @@ fn receipt_roundtrips_and_reports_installed_keys() {
 
     let loaded = Receipt::load(&env).unwrap();
     assert_eq!(loaded, r);
-    assert_eq!(loaded.get(&art.key), Some(&out));
-    let st = loaded.to_env_state(&env);
-    assert_eq!(st.id, Some(ProjectId("proj-1".into())));
-    assert!(st.installed.contains(&art.key));
-    assert!(st.dangling.is_empty());
+    assert_eq!(loaded.project_id, Some(ProjectId("proj-1".into())));
+    assert!(loaded.installed().contains(&art.key));
+    assert!(loaded.dangling(&env).is_empty());
 }
 
 #[test]

@@ -291,3 +291,102 @@ fn a_conflict_with_no_proposal_is_still_just_an_error_even_when_auto() {
     assert!(matches!(err, EngineError::Resolve(ResolveError::Conflict(_))), "{err}");
     assert_eq!(fs::read_to_string(dir.join("pyproject.toml")).unwrap(), manifest);
 }
+
+#[test]
+#[ignore = "needs uv and network"]
+fn remove_and_upgrade_work_against_real_uv() {
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    fs::write(
+        dir.join("pyproject.toml"),
+        "[project]\nname = \"app\"\nversion = \"0.1.0\"\nrequires-python = \">=3.9\"\ndependencies = [\"six>=1.0\", \"idna\"]\n",
+    )
+    .unwrap();
+    // Lock as of 2022 so there is something newer to upgrade to.
+    let locked = Command::new("uv")
+        .args(["lock", "--python", "python3"])
+        .env("UV_EXCLUDE_NEWER", "2022-01-01T00:00:00Z")
+        .current_dir(&dir)
+        .status()
+        .unwrap();
+    assert!(locked.success());
+    rig.init(&dir).unwrap();
+    assert_eq!(python(&dir, "import six; print(six.__version__)"), "1.16.0");
+
+    let up = rig.engine.upgrade(&dir, &["six".into()], &rig.opts(), &Silent).unwrap();
+    assert_eq!((up.unlinked, up.linked), (1, 1));
+    assert_eq!(python(&dir, "import six; print(six.__version__)"), "1.17.0");
+    assert!(rig.engine.export(&dir).unwrap().contains(&"six==1.17.0".to_string()));
+
+    let rm = rig.engine.remove(&dir, &["idna".into()], &rig.opts(), &Silent).unwrap();
+    assert_eq!(rm.unlinked, 1);
+    assert!(!fs::read_to_string(dir.join("pyproject.toml")).unwrap().contains("idna"));
+    assert_eq!(
+        python(&dir, "import importlib.util as u; print(u.find_spec('idna') is None)"),
+        "True"
+    );
+}
+
+#[test]
+#[ignore = "needs uv and network"]
+fn compiled_bytecode_is_shared_between_projects_and_python_accepts_it() {
+    let rig = Rig::new();
+    let (a, b) = (rig.project("a"), rig.project("b"));
+    rig.serve(&a, &["six"]).unwrap();
+    rig.serve(&b, &["six"]).unwrap();
+
+    let pyc = |dir: &Path| -> PathBuf {
+        let sp = fs::read_dir(dir.join(".venv/lib"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+            .join("site-packages");
+        fs::read_dir(sp.join("__pycache__"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("six."))
+            .expect("six has a linked .pyc")
+    };
+    let (pa, pb) = (pyc(&a), pyc(&b));
+    let (ma, mb) = (fs::metadata(&pa).unwrap(), fs::metadata(&pb).unwrap());
+    assert_eq!(ma.ino(), mb.ino(), "one .pyc on disk for both projects");
+    assert_eq!(ma.nlink(), 3, "the store plus two venvs");
+
+    // Python must accept it as is: importing does not rewrite (replace) the file.
+    python(&a, "import six");
+    assert_eq!(fs::metadata(&pa).unwrap().ino(), ma.ino(), "the linked .pyc was valid");
+}
+
+#[test]
+#[ignore = "needs uv and network"]
+fn dev_group_packages_can_be_added_and_removed_in_their_own_group() {
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    rig.serve(&dir, &["six"]).unwrap();
+    let dev = Options {
+        group: Some("dev".into()),
+        ..rig.opts()
+    };
+
+    rig.engine.serve(&dir, &["idna".into()], &dev, &Silent).unwrap();
+    let manifest = fs::read_to_string(dir.join("pyproject.toml")).unwrap();
+    let (main, groups) = manifest
+        .split_once("[dependency-groups]")
+        .expect("a dev group was created");
+    assert!(
+        groups.contains("idna") && !main.contains("idna"),
+        "idna is a dev dependency only:\n{manifest}"
+    );
+    assert_eq!(
+        python(&dir, "import idna; print('ok')"),
+        "ok",
+        "the dev group is installed"
+    );
+
+    // Without the flag uv cannot find it; with it, it goes.
+    assert!(rig.engine.remove(&dir, &["idna".into()], &rig.opts(), &Silent).is_err());
+    rig.engine.remove(&dir, &["idna".into()], &dev, &Silent).unwrap();
+    assert!(!fs::read_to_string(dir.join("pyproject.toml")).unwrap().contains("idna"));
+}

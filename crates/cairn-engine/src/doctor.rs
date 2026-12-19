@@ -9,8 +9,8 @@
 //! | `RegistryDrift`    | registry's package list differs from the venv's receipt  | rewrite the registry row |
 //! | `EnvGone`          | the environment no longer exists                         | nothing (`gc` forgets it)|
 //! | `ReceiptUnreadable`| receipt is corrupt or from a newer cairn                 | nothing (needs a human)  |
-//! | `Dangling`         | a recorded link points at a file that is missing         | nothing (`cairn init`)   |
-//! | `MissingFromStore` | a venv uses a package that is not in the store           | nothing (`cairn init`)   |
+//! | `Dangling`         | a recorded link points at a file that is missing         | re-link (runs `init`)    |
+//! | `MissingFromStore` | a venv uses a package that is not in the store           | re-fetch (runs `init`)   |
 //! | `StaleRecord`      | the env's receipt belongs to a different project         | nothing (`gc` forgets it)|
 
 use std::collections::BTreeSet;
@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 use cairn_core::{ProjectRecord, StoreKey};
 use cairn_link::receipt::Receipt;
 
-use crate::{Engine, EngineError};
+use crate::{Engine, EngineError, Options, Silent};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FindingKind {
@@ -54,7 +54,27 @@ impl DoctorReport {
 }
 
 impl Engine {
+    /// Reports problems; with `fix`, also repairs what it can (see the table above).
     pub fn doctor(&self, fix: bool) -> Result<DoctorReport, EngineError> {
+        let mut report = self.inspect(fix)?; // the exclusive store lock is released here
+        if fix {
+            // `init` re-links broken links and re-fetches missing entries, and needs the lock we just freed.
+            let mut healed = BTreeSet::new();
+            let broken =
+                |f: &&mut Finding| matches!(f.kind, FindingKind::Dangling(_) | FindingKind::MissingFromStore(_));
+            for f in report.findings.iter_mut().filter(broken) {
+                let ok = healed.contains(&f.project.id)
+                    || self.init(&f.project.project_dir, &Options::default(), &Silent).is_ok();
+                if ok {
+                    healed.insert(f.project.id.clone());
+                }
+                f.fixed = ok;
+            }
+        }
+        Ok(report)
+    }
+
+    fn inspect(&self, fix: bool) -> Result<DoctorReport, EngineError> {
         // Exclusive: no install may change a receipt or registry row while we compare them.
         let _excl = self.store.lock_exclusive()?;
         let in_store: BTreeSet<StoreKey> = self.store.keys()?.into_iter().collect();

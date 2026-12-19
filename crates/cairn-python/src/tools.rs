@@ -100,6 +100,7 @@ impl Resolver for UvResolver {
 /// `uv pip install --no-deps --require-hashes --link-mode copy --target <staging>`.
 ///
 /// * `--require-hashes` makes uv refuse anything that is not one of the locked digests.
+/// * `--compile-bytecode` stores `.pyc` files next to the sources (uv skips files that do not compile).
 /// * `--link-mode copy` makes the store own its bytes. With uv's default (hardlink), staged
 ///   files would share inodes with uv's cache, and making them read-only would change uv's files.
 #[derive(Clone, Debug, Default)]
@@ -133,6 +134,8 @@ impl Fetcher for UvFetcher {
             os("--require-hashes"),
             os("--link-mode"),
             os("copy"),
+            // Compile once here; every venv then links the same .pyc files instead of compiling its own.
+            os("--compile-bytecode"),
             os("--python"),
             python.into_os_string(),
             os("--target"),
@@ -203,8 +206,34 @@ impl ManifestEditor for UvEditor {
     }
 
     fn add(&self, m: &ManifestRef, specs: &[String], opts: &ProjectOpts) -> Result<(), ResolveError> {
+        self.edit(m, &["add", "--no-sync"], opts, group_then(opts, specs))
+    }
+
+    fn remove(&self, m: &ManifestRef, names: &[String], opts: &ProjectOpts) -> Result<(), ResolveError> {
+        self.edit(m, &["remove", "--no-sync"], opts, group_then(opts, names))
+    }
+
+    fn upgrade(&self, m: &ManifestRef, names: &[String], opts: &ProjectOpts) -> Result<(), ResolveError> {
+        let tail = if names.is_empty() {
+            vec![os("--upgrade")]
+        } else {
+            names.iter().flat_map(|n| [os("--upgrade-package"), os(n)]).collect()
+        };
+        self.edit(m, &["lock"], opts, tail)
+    }
+}
+
+impl UvEditor {
+    /// Runs `uv <head> [--python P] [--offline] <tail>` in the manifest's folder.
+    fn edit(
+        &self,
+        m: &ManifestRef,
+        head: &[&str],
+        opts: &ProjectOpts,
+        tail: Vec<OsString>,
+    ) -> Result<(), ResolveError> {
         let dir = project_dir(m).map_err(ResolveError::Tool)?;
-        let mut args = vec![os("add"), os("--no-sync")];
+        let mut args: Vec<OsString> = head.iter().map(|h| os(h)).collect();
         if let Some(py) = &opts.interpreter {
             args.push(os("--python"));
             args.push(os(py));
@@ -212,10 +241,16 @@ impl ManifestEditor for UvEditor {
         if opts.offline {
             args.push(os("--offline"));
         }
-        args.extend(specs.iter().map(|s| os(s)));
+        args.extend(tail);
         self.uv.run(args, &dir).map_err(|e| e.into_resolve_error())?;
         Ok(())
     }
+}
+
+/// `--group <g>` (when asked for) followed by the package arguments.
+fn group_then(opts: &ProjectOpts, items: &[String]) -> Vec<OsString> {
+    let group = opts.group.iter().flat_map(|g| [os("--group"), os(g)]);
+    group.chain(items.iter().map(|s| os(s))).collect()
 }
 
 /// A valid, normalised project name derived from the directory name.

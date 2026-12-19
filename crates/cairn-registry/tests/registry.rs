@@ -192,7 +192,7 @@ fn forget_cascades_and_is_idempotent() {
 fn unknown_projects_are_errors_not_silent_noops() {
     let r = SqliteRegistry::open_in_memory().unwrap();
     assert!(r.set_env_contents(&pid("ghost"), &set(&[key("six", "1.0")])).is_err());
-    assert!(r.touch(&pid("ghost")).is_err());
+    assert!(r.touch_at(&pid("ghost"), SystemTime::now()).is_err());
     assert!(
         r.referenced_keys(&pid("ghost")).unwrap().is_empty(),
         "reading an unknown project is just empty"
@@ -203,10 +203,6 @@ fn unknown_projects_are_errors_not_silent_noops() {
 fn touch_moves_last_seen_forward() {
     let r = SqliteRegistry::open_in_memory().unwrap();
     r.upsert_project(&project("a", "/work/a", secs_ago(90 * DAY))).unwrap();
-    r.touch(&pid("a")).unwrap();
-    let seen = r.projects().unwrap()[0].last_seen;
-    assert!(SystemTime::now().duration_since(seen).unwrap() < Duration::from_secs(5));
-
     let t = secs_ago(3 * DAY);
     r.touch_at(&pid("a"), t).unwrap();
     assert_eq!(r.projects().unwrap()[0].last_seen, t);

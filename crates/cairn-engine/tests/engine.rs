@@ -9,13 +9,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cairn_core::{
-    EcoError, Ecosystem, EcosystemId, EnvLayout, EnvOpts, EnvRoot, EnvState, FetchError, Fetcher, LinkMode, LockSet,
+    EcoError, Ecosystem, EcosystemId, EnvLayout, EnvOpts, EnvRoot, FetchError, Fetcher, LinkMode, LockSet,
     LockedPackage, ManifestEditor, ManifestRef, Materialization, PackageName, ProjectOpts, Requirements, ResolveError,
     ResolveHints, Resolver, StoreKey, StoredArtifact, Variant,
 };
 use cairn_engine::{
-    AbortDecider, AutoDecider, Engine, EngineError, Event, FileAuditLog, FindingKind, GcOptions, Options, Reporter,
-    Silent,
+    AbortDecider, AdoptOptions, AdoptOutcome, AutoDecider, Engine, EngineError, Event, FileAuditLog, FindingKind,
+    GcOptions, Options, Reporter, Silent, BACKUP_DIR,
 };
 use cairn_link::receipt::Receipt;
 use cairn_link::FsLinker;
@@ -35,6 +35,8 @@ struct World {
     fail_add: AtomicBool,
     /// While set, resolving conflicts until the manifest was given exactly this spec.
     fix: Mutex<Option<String>>,
+    /// The dependency group of every add/remove the editor was asked for.
+    groups: Mutex<Vec<Option<String>>>,
 }
 
 impl World {
@@ -46,6 +48,7 @@ impl World {
             fail_fetch_for: Mutex::new(None),
             fail_add: AtomicBool::new(false),
             fix: Mutex::new(None),
+            groups: Mutex::new(Vec::new()),
         })
     }
     fn set_specs(&self, names: &[&str]) {
@@ -192,9 +195,6 @@ impl EnvLayout for FakeLayout {
     fn materialize(&self, env: &EnvRoot, art: &StoredArtifact) -> Result<Materialization, EcoError> {
         self.0.materialize(env, art)
     }
-    fn scan(&self, root: &EnvRoot) -> Result<EnvState, EcoError> {
-        self.0.scan(root)
-    }
 }
 
 struct FakeEditor(Arc<World>);
@@ -207,7 +207,22 @@ impl ManifestEditor for FakeEditor {
             path,
         })
     }
-    fn add(&self, m: &ManifestRef, specs: &[String], _: &ProjectOpts) -> Result<(), ResolveError> {
+    fn remove(&self, m: &ManifestRef, names: &[String], o: &ProjectOpts) -> Result<(), ResolveError> {
+        self.0.groups.lock().unwrap().push(o.group.clone());
+        self.0.specs.lock().unwrap().retain(|s| !names.contains(s));
+        let mut text = fs::read_to_string(&m.path).unwrap_or_default();
+        for n in names {
+            text.push_str(&format!("# removed {n}\n"));
+        }
+        fs::write(&m.path, text).unwrap();
+        Ok(())
+    }
+    fn upgrade(&self, _: &ManifestRef, _: &[String], _: &ProjectOpts) -> Result<(), ResolveError> {
+        *self.0.version.lock().unwrap() = "2.0".into();
+        Ok(())
+    }
+    fn add(&self, m: &ManifestRef, specs: &[String], o: &ProjectOpts) -> Result<(), ResolveError> {
+        self.0.groups.lock().unwrap().push(o.group.clone());
         if self.0.fail_add.load(Ordering::SeqCst) {
             return Err(ResolveError::Conflict(cairn_core::Conflict {
                 involved: vec![],
@@ -287,7 +302,9 @@ impl Reporter for Recorder {
             Event::CreatedEnv(_) => "env".to_string(),
             Event::Resolving => "resolve".to_string(),
             Event::Unlinking { name, version } => format!("unlink {name} {version}"),
-            Event::Fetching { name, version } => format!("fetch {name} {version}"),
+            Event::Fetching { name, version, .. } => format!("fetch {name} {version}"),
+            Event::Adopting(_) | Event::Removing(_) | Event::Upgrading(_) => return,
+            Event::Fetched { .. } => return, // timing detail; sequences are asserted without it
             Event::Linking { name, version } => format!("link {name} {version}"),
             Event::ApplyingProposal(why) => format!("fix {why}"),
         };
@@ -933,21 +950,78 @@ fn doctor_repairs_registry_drift_from_the_receipt() {
 }
 
 #[test]
-fn doctor_reports_what_it_cannot_fix_and_does_not_touch_it() {
+fn doctor_reports_without_fix_and_leaves_an_environment_that_is_gone_for_gc() {
     let rig = Rig::new();
     let (a, _b) = two_projects(&rig);
+    let alpha = a.join(format!("{SP}/alpha/__init__.py"));
 
-    // a dangling link: a linked file vanished from the venv
-    fs::remove_file(a.join(format!("{SP}/alpha/__init__.py"))).unwrap();
-    let r = rig.engine.doctor(true).unwrap();
+    fs::remove_file(&alpha).unwrap(); // a linked file vanished from the venv
+    let r = rig.engine.doctor(false).unwrap();
     assert!(matches!(r.findings[0].kind, FindingKind::Dangling(1)));
     assert_eq!(r.unresolved(), 1);
+    assert!(!alpha.exists(), "report-only changes nothing");
 
-    // the env disappearing is reported, and the registry row is left for gc
     fs::remove_dir_all(a.join(".venv")).unwrap();
     let r = rig.engine.doctor(true).unwrap();
-    assert!(r.findings.iter().any(|f| f.kind == FindingKind::EnvGone && !f.fixed));
-    assert_eq!(rig.engine.registry().projects().unwrap().len(), 2);
+    assert!(
+        r.findings.iter().any(|f| f.kind == FindingKind::EnvGone && !f.fixed),
+        "nothing to repair there"
+    );
+    assert_eq!(
+        rig.engine.registry().projects().unwrap().len(),
+        2,
+        "the registry row is left for gc"
+    );
+}
+
+#[test]
+fn doctor_fix_relinks_a_vanished_file_and_refetches_an_entry_the_store_lost() {
+    let rig = Rig::new();
+    let (a, b) = two_projects(&rig);
+    let alpha = a.join(format!("{SP}/alpha/__init__.py"));
+    fs::remove_file(&alpha).unwrap();
+
+    let r = rig.engine.doctor(true).unwrap();
+    assert!(r.findings.iter().all(|f| f.fixed), "{:?}", r.findings);
+    assert_eq!(fs::read_to_string(&alpha).unwrap(), "version=1.0");
+
+    // alpha's store entry is lost; both projects still hold their own hardlinked files
+    cairn_store::force_remove_all(&rig.root.join("home/store/fake/alpha")).unwrap();
+    assert!(rig
+        .engine
+        .doctor(false)
+        .unwrap()
+        .findings
+        .iter()
+        .any(|f| matches!(f.kind, FindingKind::MissingFromStore(_))));
+    let before = rig.w.fetches.load(std::sync::atomic::Ordering::SeqCst);
+    let r = rig.engine.doctor(true).unwrap();
+    assert!(r.findings.iter().all(|f| f.fixed), "{:?}", r.findings);
+    assert_eq!(
+        rig.w.fetches.load(std::sync::atomic::Ordering::SeqCst),
+        before + 1,
+        "fetched once for both projects"
+    );
+    assert!(rig.engine.store().get(&key("alpha", "1.0")).is_some());
+    assert_eq!(read(&b, &format!("{SP}/alpha/__init__.py")), "version=1.0");
+    assert!(rig.engine.doctor(false).unwrap().is_healthy());
+}
+
+#[test]
+fn plain_init_also_heals_what_doctor_would_report() {
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    rig.serve(&dir, &["alpha"]).unwrap();
+    let f = dir.join(format!("{SP}/alpha/__init__.py"));
+    fs::remove_file(&f).unwrap();
+
+    let r = rig.init(&dir).unwrap();
+    assert_eq!(
+        (r.linked, r.fetched),
+        (1, 0),
+        "re-linked from the store, nothing downloaded"
+    );
+    assert_eq!(fs::read_to_string(&f).unwrap(), "version=1.0");
 }
 
 #[test]
@@ -1091,5 +1165,512 @@ fn a_fix_that_never_works_gives_up_after_the_round_limit_and_restores_the_manife
         fs::read_to_string(dir.join("pyproject.toml")).unwrap(),
         before,
         "every edit made while trying is undone"
+    );
+}
+
+// ───────────── adopt ─────────────
+
+/// A project as it looks before cairn: a manifest and a hand-made venv with a marker file in it.
+fn legacy_project(rig: &Rig, name: &str) -> PathBuf {
+    let dir = rig.project(name);
+    fs::write(dir.join("pyproject.toml"), "[project]\nname = \"x\"\n").unwrap();
+    let venv = dir.join(".venv");
+    fs::create_dir_all(venv.join("lib")).unwrap();
+    fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\nversion = 3.12.3\n").unwrap();
+    fs::write(venv.join("lib/old-marker.txt"), "old").unwrap();
+    dir
+}
+
+fn adopt(rig: &Rig, a: &AdoptOptions) -> Vec<(PathBuf, AdoptOutcome)> {
+    rig.engine
+        .adopt(&rig.root.join("projects"), a, &Options::default(), &Silent)
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.dir, e.outcome))
+        .collect()
+}
+
+fn marker(dir: &Path) -> Option<String> {
+    fs::read_to_string(dir.join(".venv/lib/old-marker.txt")).ok()
+}
+
+#[test]
+fn adopt_replaces_the_old_venv_with_a_cairn_one_and_keeps_the_old_as_a_backup() {
+    let rig = Rig::new();
+    let dir = legacy_project(&rig, "app");
+    rig.w.set_specs(&["alpha"]);
+
+    let r = adopt(&rig, &AdoptOptions::default());
+    assert_eq!(r.len(), 1);
+    let AdoptOutcome::Adopted { total, backup, .. } = &r[0].1 else {
+        panic!("{:?}", r[0].1)
+    };
+    assert_eq!(*total, 1);
+    assert_eq!(backup.as_deref(), Some(dir.join(BACKUP_DIR).as_path()));
+
+    assert!(
+        Receipt::path(&EnvRoot(dir.join(".venv"))).is_file(),
+        "the new venv is cairn's"
+    );
+    assert_eq!(marker(&dir), None, "the old files are not in the new venv");
+    assert_eq!(
+        fs::read_to_string(dir.join(BACKUP_DIR).join("lib/old-marker.txt")).unwrap(),
+        "old"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join(BACKUP_DIR).join(".gitignore")).unwrap(),
+        "*\n",
+        "git must not pick the backup up"
+    );
+    assert_eq!(read(&dir, &format!("{SP}/alpha/__init__.py")), "version=1.0");
+    assert_eq!(rig.engine.registry().projects().unwrap().len(), 1);
+}
+
+#[test]
+fn a_dry_run_reports_what_would_happen_and_changes_nothing() {
+    let rig = Rig::new();
+    let dir = legacy_project(&rig, "app");
+    rig.w.set_specs(&["alpha"]);
+
+    let r = adopt(
+        &rig,
+        &AdoptOptions {
+            dry_run: true,
+            ..AdoptOptions::default()
+        },
+    );
+    assert!(
+        matches!(
+            r[0].1,
+            AdoptOutcome::WouldAdopt {
+                replaces_venv: true,
+                from_requirements: false,
+                ..
+            }
+        ),
+        "{:?}",
+        r[0].1
+    );
+    assert_eq!(marker(&dir).as_deref(), Some("old"));
+    assert!(!dir.join(BACKUP_DIR).exists());
+    assert!(!Receipt::path(&EnvRoot(dir.join(".venv"))).exists());
+    assert!(rig.engine.registry().projects().unwrap().is_empty());
+}
+
+#[test]
+fn a_failed_adoption_puts_the_old_venv_back_exactly_as_it_was() {
+    let rig = Rig::new();
+    let dir = legacy_project(&rig, "app");
+    rig.w.set_specs(&["alpha"]);
+    *rig.w.fail_fetch_for.lock().unwrap() = Some("alpha".into());
+
+    let r = adopt(&rig, &AdoptOptions::default());
+    let AdoptOutcome::Failed { restored, error } = &r[0].1 else {
+        panic!("{:?}", r[0].1)
+    };
+    assert!(*restored, "{error}");
+    assert_eq!(
+        marker(&dir).as_deref(),
+        Some("old"),
+        "the project still has its original environment"
+    );
+    assert!(!dir.join(BACKUP_DIR).exists());
+    assert!(!Receipt::path(&EnvRoot(dir.join(".venv"))).exists());
+
+    // and the failure is not sticky: fix the cause and adopt again
+    *rig.w.fail_fetch_for.lock().unwrap() = None;
+    assert!(matches!(
+        adopt(&rig, &AdoptOptions::default())[0].1,
+        AdoptOutcome::Adopted { .. }
+    ));
+}
+
+#[test]
+fn adopting_twice_skips_projects_that_are_already_cairns() {
+    let rig = Rig::new();
+    legacy_project(&rig, "app");
+    rig.w.set_specs(&["alpha"]);
+    adopt(&rig, &AdoptOptions::default());
+    assert_eq!(adopt(&rig, &AdoptOptions::default())[0].1, AdoptOutcome::AlreadyAdopted);
+}
+
+#[test]
+fn delete_old_removes_the_backup_only_after_success() {
+    let rig = Rig::new();
+    let dir = legacy_project(&rig, "app");
+    rig.w.set_specs(&["alpha"]);
+    let r = adopt(
+        &rig,
+        &AdoptOptions {
+            delete_old: true,
+            ..AdoptOptions::default()
+        },
+    );
+    assert!(
+        matches!(&r[0].1, AdoptOutcome::Adopted { backup: None, .. }),
+        "{:?}",
+        r[0].1
+    );
+    assert!(!dir.join(BACKUP_DIR).exists());
+
+    let rig = Rig::new();
+    let dir = legacy_project(&rig, "app");
+    rig.w.set_specs(&["alpha"]);
+    *rig.w.fail_fetch_for.lock().unwrap() = Some("alpha".into());
+    adopt(
+        &rig,
+        &AdoptOptions {
+            delete_old: true,
+            ..AdoptOptions::default()
+        },
+    );
+    assert_eq!(
+        marker(&dir).as_deref(),
+        Some("old"),
+        "a failure never deletes the old environment"
+    );
+}
+
+#[test]
+fn an_existing_backup_or_a_non_venv_dot_venv_is_skipped_untouched_and_the_rest_still_run() {
+    let rig = Rig::new();
+    let with_backup = legacy_project(&rig, "a-has-backup");
+    fs::create_dir_all(with_backup.join(BACKUP_DIR)).unwrap();
+    let not_a_venv = rig.project("b-not-a-venv");
+    fs::write(not_a_venv.join("pyproject.toml"), "[project]\nname = \"x\"\n").unwrap();
+    fs::create_dir_all(not_a_venv.join(".venv")).unwrap();
+    fs::write(not_a_venv.join(".venv/precious.txt"), "keep").unwrap();
+    let good = legacy_project(&rig, "c-good");
+    rig.w.set_specs(&["alpha"]);
+
+    let r = adopt(&rig, &AdoptOptions::default());
+    assert_eq!(r.len(), 3);
+    assert!(
+        matches!(&r[0].1, AdoptOutcome::Skipped(m) if m.contains(BACKUP_DIR)),
+        "{:?}",
+        r[0].1
+    );
+    assert!(
+        matches!(&r[1].1, AdoptOutcome::Skipped(m) if m.contains("not a virtualenv")),
+        "{:?}",
+        r[1].1
+    );
+    assert!(matches!(r[2].1, AdoptOutcome::Adopted { .. }), "{:?}", r[2].1);
+    assert_eq!(marker(&with_backup).as_deref(), Some("old"));
+    assert_eq!(
+        fs::read_to_string(not_a_venv.join(".venv/precious.txt")).unwrap(),
+        "keep"
+    );
+    assert!(Receipt::path(&EnvRoot(good.join(".venv"))).is_file());
+}
+
+#[test]
+fn a_project_without_a_venv_is_adopted_too_and_has_nothing_to_back_up() {
+    let rig = Rig::new();
+    let dir = rig.project("fresh");
+    fs::write(dir.join("pyproject.toml"), "[project]\nname = \"x\"\n").unwrap();
+    rig.w.set_specs(&["alpha"]);
+    let r = adopt(&rig, &AdoptOptions::default());
+    assert!(
+        matches!(&r[0].1, AdoptOutcome::Adopted { backup: None, .. }),
+        "{:?}",
+        r[0].1
+    );
+    assert!(!dir.join(BACKUP_DIR).exists());
+}
+
+#[test]
+fn a_requirements_only_folder_needs_an_explicit_opt_in_because_it_creates_a_manifest() {
+    let rig = Rig::new();
+    let dir = rig.project("old-style");
+    fs::write(dir.join("requirements.txt"), "alpha\n").unwrap();
+
+    let r = adopt(&rig, &AdoptOptions::default());
+    assert!(
+        matches!(&r[0].1, AdoptOutcome::Skipped(m) if m.contains("--import-requirements")),
+        "{:?}",
+        r[0].1
+    );
+    assert!(!dir.join("pyproject.toml").exists() && !dir.join(".venv").exists());
+
+    rig.w.set_specs(&[]);
+    let r = adopt(
+        &rig,
+        &AdoptOptions {
+            import_requirements: true,
+            ..AdoptOptions::default()
+        },
+    );
+    assert!(matches!(r[0].1, AdoptOutcome::Adopted { .. }), "{:?}", r[0].1);
+    assert!(dir.join("pyproject.toml").is_file());
+}
+
+#[test]
+fn a_failed_requirements_adoption_leaves_no_manifest_behind() {
+    let rig = Rig::new();
+    let dir = rig.project("old-style");
+    fs::write(dir.join("requirements.txt"), "alpha\n").unwrap();
+    *rig.w.fail_fetch_for.lock().unwrap() = Some("alpha".into());
+
+    let r = adopt(
+        &rig,
+        &AdoptOptions {
+            import_requirements: true,
+            ..AdoptOptions::default()
+        },
+    );
+    assert!(
+        matches!(r[0].1, AdoptOutcome::Failed { restored: true, .. }),
+        "{:?}",
+        r[0].1
+    );
+    assert!(!dir.join("pyproject.toml").exists() && !dir.join(".venv").exists());
+    assert!(dir.join("requirements.txt").is_file());
+}
+
+#[test]
+fn adopt_rejects_a_root_that_is_not_a_directory() {
+    let rig = Rig::new();
+    let err = rig
+        .engine
+        .adopt(
+            &rig.root.join("nope"),
+            &AdoptOptions::default(),
+            &Options::default(),
+            &Silent,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("not a directory"), "{err}");
+}
+
+// ───────────── foreign environments ─────────────
+
+/// A venv some other tool filled: has packages, no cairn receipt.
+fn pip_made_venv(dir: &Path, packages: &[&str]) {
+    let sp = dir.join(".venv/lib/python3.12/site-packages");
+    fs::create_dir_all(&sp).unwrap();
+    fs::write(dir.join(".venv/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+    for p in packages {
+        fs::create_dir_all(sp.join(format!("{p}-1.0.dist-info"))).unwrap();
+        fs::write(sp.join(format!("{p}-1.0.dist-info/INSTALLER")), "pip\n").unwrap();
+    }
+}
+
+#[test]
+fn a_venv_with_someone_elses_packages_is_refused_before_anything_is_linked() {
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    fs::write(dir.join("pyproject.toml"), "[project]\nname = \"x\"\n").unwrap();
+    pip_made_venv(&dir, &["contourpy", "numpy"]);
+    rig.w.set_specs(&["alpha"]);
+
+    for result in [rig.init(&dir), rig.serve(&dir, &["alpha"])] {
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err, EngineError::ForeignEnvironment { packages: 2, .. }),
+            "{err}"
+        );
+        assert!(err.to_string().contains("cairn adopt"), "{err}");
+    }
+    assert!(
+        !Receipt::path(&EnvRoot(dir.join(".venv"))).exists(),
+        "no receipt was written"
+    );
+    assert!(
+        !dir.join(".venv/lib/python3.12/site-packages/alpha").exists(),
+        "nothing was linked"
+    );
+    assert!(rig.engine.store().keys().unwrap().is_empty(), "nothing was downloaded");
+}
+
+#[test]
+fn the_tooling_a_plain_venv_ships_with_does_not_count_as_foreign() {
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    fs::write(dir.join("pyproject.toml"), "[project]\nname = \"x\"\n").unwrap();
+    pip_made_venv(&dir, &["pip", "setuptools", "wheel"]);
+    rig.w.set_specs(&["alpha"]);
+    assert_eq!(rig.init(&dir).unwrap().total, 1);
+}
+
+#[test]
+fn a_venv_cairn_made_is_never_foreign_and_adopt_is_the_way_out_for_one_that_is() {
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    rig.serve(&dir, &["alpha"]).unwrap();
+    assert!(rig.init(&dir).is_ok(), "re-running on cairn's own venv is fine");
+
+    let legacy = rig.project("legacy");
+    fs::write(legacy.join("pyproject.toml"), "[project]\nname = \"x\"\n").unwrap();
+    pip_made_venv(&legacy, &["contourpy"]);
+    assert!(rig.init(&legacy).is_err());
+    let r = adopt(&rig, &AdoptOptions::default());
+    assert!(
+        r.iter()
+            .any(|(d, o)| d == &legacy && matches!(o, AdoptOutcome::Adopted { .. })),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn serve_refuses_a_foreign_venv_before_creating_a_manifest_for_it() {
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    pip_made_venv(&dir, &["contourpy"]);
+    let err = rig.serve(&dir, &["alpha"]).unwrap_err();
+    assert!(matches!(err, EngineError::ForeignEnvironment { .. }), "{err}");
+    assert!(
+        !dir.join("pyproject.toml").exists(),
+        "nothing was created in the project"
+    );
+}
+
+#[test]
+fn adopt_leaves_projects_with_another_tools_lock_file_alone() {
+    let rig = Rig::new();
+    let dir = legacy_project(&rig, "poetry-ish");
+    fs::write(dir.join("poetry.lock"), "").unwrap();
+    rig.w.set_specs(&["alpha"]);
+
+    let r = adopt(&rig, &AdoptOptions::default());
+    assert!(
+        matches!(&r[0].1, AdoptOutcome::Skipped(m) if m.contains("poetry.lock") && m.contains("mv .venv")),
+        "{:?}",
+        r[0].1
+    );
+    assert_eq!(marker(&dir).as_deref(), Some("old"), "the project is untouched");
+}
+
+#[test]
+fn gc_clears_abandoned_staging_but_a_dry_run_does_not() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::new();
+    let dead = rig.root.join("home/store/.staging/12345-0-1/pkg");
+    fs::create_dir_all(&dead).unwrap();
+    fs::write(dead.join("f.py"), "x").unwrap();
+    fs::set_permissions(&dead, fs::Permissions::from_mode(0o555)).unwrap(); // as a half-committed entry would be
+
+    let left = || fs::read_dir(rig.root.join("home/store/.staging")).unwrap().count();
+    rig.engine
+        .gc(&GcOptions {
+            dry_run: true,
+            ..eager()
+        })
+        .unwrap();
+    assert_eq!(left(), 1);
+    rig.engine.gc(&eager()).unwrap();
+    assert_eq!(left(), 0);
+    assert!(rig.root.join("home/store/.lock").exists(), "the lock file stays");
+}
+
+// ───────────── remove, upgrade, export ─────────────
+
+#[test]
+fn remove_takes_a_package_out_of_the_manifest_and_the_venv_but_not_the_store() {
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    rig.serve(&dir, &["alpha", "beta"]).unwrap();
+
+    let r = rig
+        .engine
+        .remove(&dir, &["beta".into()], &Options::default(), &Silent)
+        .unwrap();
+    assert_eq!((r.total, r.unlinked, r.fetched), (1, 1, 0));
+    assert!(!dir.join(format!("{SP}/beta")).exists());
+    assert_eq!(read(&dir, &format!("{SP}/alpha/__init__.py")), "version=1.0");
+    assert!(fs::read_to_string(dir.join("pyproject.toml"))
+        .unwrap()
+        .contains("# removed beta"));
+    assert!(
+        rig.engine.store().get(&key("beta", "1.0")).is_some(),
+        "gc decides when it goes"
+    );
+}
+
+#[test]
+fn remove_and_upgrade_need_an_existing_project() {
+    let rig = Rig::new();
+    let dir = rig.project("empty");
+    let o = Options::default();
+    assert!(matches!(
+        rig.engine.remove(&dir, &["x".into()], &o, &Silent),
+        Err(EngineError::NoManifest(_))
+    ));
+    assert!(matches!(
+        rig.engine.upgrade(&dir, &[], &o, &Silent),
+        Err(EngineError::NoManifest(_))
+    ));
+}
+
+#[test]
+fn upgrade_moves_to_the_new_version_and_unlinks_the_old_one() {
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    rig.serve(&dir, &["alpha"]).unwrap();
+
+    let r = rig.engine.upgrade(&dir, &[], &Options::default(), &Silent).unwrap();
+    assert_eq!((r.unlinked, r.fetched, r.linked), (1, 1, 1));
+    assert_eq!(read(&dir, &format!("{SP}/alpha/__init__.py")), "version=2.0");
+    assert_eq!(rig.engine.export(&dir).unwrap(), ["alpha==2.0"]);
+}
+
+#[test]
+fn export_lists_exactly_what_is_installed_and_refuses_a_folder_without_cairn() {
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    rig.serve(&dir, &["beta", "alpha"]).unwrap();
+    assert_eq!(
+        rig.engine.export(&dir).unwrap(),
+        ["alpha==1.0", "beta==1.0"],
+        "sorted, pinned"
+    );
+
+    let err = rig.engine.export(&rig.project("none")).unwrap_err();
+    assert!(err.to_string().contains("cairn init"), "{err}");
+}
+
+// ───────────── healing only what is broken; dependency groups ─────────────
+
+#[test]
+fn a_lost_store_entry_is_fetched_again_without_touching_the_links_that_still_work() {
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    rig.serve(&dir, &["alpha"]).unwrap();
+    let file = dir.join(format!("{SP}/alpha/__init__.py"));
+    let inode = fs::metadata(&file).unwrap().ino();
+    cairn_store::force_remove_all(&rig.root.join("home/store/fake/alpha")).unwrap();
+
+    let r = rig.init(&dir).unwrap();
+    assert_eq!(
+        (r.fetched, r.unlinked, r.linked),
+        (1, 0, 0),
+        "only the store is repaired"
+    );
+    assert_eq!(
+        fs::metadata(&file).unwrap().ino(),
+        inode,
+        "the venv's file was never removed and re-made"
+    );
+    assert!(rig.engine.store().get(&key("alpha", "1.0")).is_some());
+}
+
+#[test]
+fn serve_and_remove_pass_the_dependency_group_to_the_editor() {
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    let dev = Options {
+        group: Some("dev".into()),
+        ..Options::default()
+    };
+    let specs = vec!["alpha".to_string()];
+
+    rig.engine.serve(&dir, &specs, &Options::default(), &Silent).unwrap();
+    rig.engine.serve(&dir, &["beta".to_string()], &dev, &Silent).unwrap();
+    rig.engine.remove(&dir, &["beta".to_string()], &dev, &Silent).unwrap();
+    rig.engine.remove(&dir, &specs, &Options::default(), &Silent).unwrap();
+
+    assert_eq!(
+        *rig.w.groups.lock().unwrap(),
+        [None, Some("dev".to_string()), Some("dev".to_string()), None]
     );
 }

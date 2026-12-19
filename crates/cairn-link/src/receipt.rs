@@ -10,9 +10,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use cairn_core::{
-    EcosystemId, EnvRoot, EnvState, LinkError, LinkMode, LinkOutcome, PackageName, ProjectId, StoreKey, Variant,
-};
+use cairn_core::{EcosystemId, EnvRoot, LinkError, LinkMode, LinkOutcome, PackageName, ProjectId, StoreKey, Variant};
 use serde::{Deserialize, Serialize};
 
 const FORMAT_VERSION: u32 = 1;
@@ -120,42 +118,42 @@ impl Receipt {
         self.entries.remove(key)
     }
 
-    pub fn get(&self, key: &StoreKey) -> Option<&LinkOutcome> {
-        self.entries.get(key)
-    }
-
     pub fn installed(&self) -> BTreeSet<StoreKey> {
         self.entries.keys().cloned().collect()
     }
 
     /// Recorded files that are missing, or symlinks whose target is gone.
     pub fn dangling(&self, env: &EnvRoot) -> Vec<PathBuf> {
-        let mut bad = Vec::new();
-        for o in self.entries.values() {
-            for rel in &o.files {
-                let p = env.0.join(rel);
-                let broken = match fs::symlink_metadata(&p) {
-                    Err(_) => true,
-                    Ok(md) if md.file_type().is_symlink() => fs::metadata(&p).is_err(),
-                    Ok(_) => false,
-                };
-                if broken {
-                    bad.push(rel.clone());
-                }
-            }
-        }
+        let mut bad: Vec<PathBuf> = self.entries.values().flat_map(|o| dangling_in(env, o)).collect();
         bad.sort();
         bad
     }
 
-    /// The view `EnvLayout::scan` needs.
-    pub fn to_env_state(&self, env: &EnvRoot) -> EnvState {
-        EnvState {
-            id: self.project_id.clone(),
-            installed: self.installed(),
-            dangling: self.dangling(env),
-        }
+    /// Entries with a recorded file that is gone. Dropping them from the receipt lets the next plan link
+    /// them again. A lost *store* entry is not listed: the plan fetches it by itself, and the links the
+    /// venv holds are still good (a hardlink keeps the data alive), so they must not be torn up first.
+    pub fn broken(&self, env: &EnvRoot) -> Vec<StoreKey> {
+        self.entries
+            .iter()
+            .filter(|(_, o)| !dangling_in(env, o).is_empty())
+            .map(|(k, _)| k.clone())
+            .collect()
     }
+}
+
+fn dangling_in(env: &EnvRoot, o: &LinkOutcome) -> Vec<PathBuf> {
+    o.files
+        .iter()
+        .filter(|rel| {
+            let p = env.0.join(rel);
+            match fs::symlink_metadata(&p) {
+                Err(_) => true,
+                Ok(md) if md.file_type().is_symlink() => fs::metadata(&p).is_err(),
+                Ok(_) => false,
+            }
+        })
+        .cloned()
+        .collect()
 }
 
 // ───────────── on-disk representation (kept separate from the domain types) ─────────────

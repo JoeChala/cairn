@@ -87,7 +87,7 @@ impl SqliteRegistry {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Like [`Registry::touch`] but with an explicit timestamp (used by tests and `doctor`).
+    /// Sets a project's `last_seen` to an explicit time (used by tests).
     pub fn touch_at(&self, id: &ProjectId, at: SystemTime) -> Result<(), RegistryError> {
         let n = self
             .conn()
@@ -165,10 +165,6 @@ impl Registry for SqliteRegistry {
             }
         }
         tx.commit().map_err(|e| db_err("commit", e))
-    }
-
-    fn touch(&self, id: &ProjectId) -> Result<(), RegistryError> {
-        self.touch_at(id, SystemTime::now())
     }
 
     fn projects(&self) -> Result<Vec<ProjectRecord>, RegistryError> {

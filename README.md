@@ -40,6 +40,10 @@ cairn aims to fix that:
 - **Store.** `<root>/<ecosystem>/<name>/<version>/<variant>/`. Entries are written to a
   staging directory and become visible through an atomic rename, then lose their write bits.
   A crash can never leave a half-written entry.
+- **Compiled bytecode is shared too.** Each package is compiled once when it enters the store, and venvs link
+  the matching `.pyc` files instead of compiling their own. On `requests` and its dependencies that is
+  about 1 MB per venv stored once instead of per project, and the first import is faster (216 ms vs 349 ms in
+  one trial). Only bytecode for the venv's own Python version is linked.
 - **Linking.** Hardlinks by default (the OS refcounts files, so a deleted venv frees its
   references automatically), falling back to symlinks and then copies when the store and the
   project are on different filesystems. Paths are validated so a package cannot write outside
@@ -55,6 +59,12 @@ The design is explained in [docs/DESIGN.md](docs/DESIGN.md).
 cairn serve requests "flask>=3"   # no pyproject.toml? one is created. Adds the packages and builds .venv
 cairn init                        # pyproject.toml already here? build .venv from it
 cairn import requirements.txt     # start a project from an existing requirements file
+cairn remove requests             # take a package out of pyproject.toml and .venv
+cairn upgrade [pkg]               # newest allowed versions (all packages if none named)
+cairn run pytest -q               # run a command inside .venv, no activation needed
+cairn export > requirements.txt   # what is installed, pinned
+cairn stats                       # how much disk sharing saves
+cairn adopt ~/code --dry-run       # move your existing projects onto cairn (preview first)
 cairn ls --unused                 # what could be reclaimed?
 cairn gc --dry-run                # what would be removed?
 cairn doctor                      # does the registry match reality?
@@ -62,10 +72,15 @@ cairn doctor                      # does the registry match reality?
 
 - **`cairn init`** sets up `.venv` for the `pyproject.toml` in the current folder (it fails with a
   hint if there is none). Run it again after editing the file and the venv follows: removed
-  packages are unlinked and changed versions are swapped.
+  packages are unlinked and changed versions are swapped. Like `serve`, it lets `uv` write a `uv.lock`
+  next to `pyproject.toml`, and it picks versions from `pyproject.toml` alone (other tools' lock files are
+  not read).
 - **`cairn serve <packages>`** is `uv add` plus `init`. Without a `pyproject.toml` it first creates a
   minimal one, so the project stays reproducible (`uv.lock` is written next to it). If the very
   first `serve` fails, nothing is left behind. Without package names it behaves like `init`.
+- Downloads print `[2/5] downloading numpy 2.5.5`, with a small spinner and elapsed time under it on a terminal
+  (plain lines when piped), then the size and time when each one finishes. `uv` does not report byte progress to cairn,
+  so there is no percentage bar.
 - Options: `--python 3.12` (or a path), `--link-mode hardlink|symlink|copy`, `--offline`,
   `-C <dir>`, `--lang python`, `--auto` (see conflicts below).
 - Data lives in `$CAIRN_HOME`, else `$XDG_DATA_HOME/cairn`, else `~/.local/share/cairn`
@@ -77,17 +92,36 @@ cairn doctor                      # does the registry match reality?
 - **`cairn gc [--dry-run]`** removes store entries that nothing references and forgets projects whose
   environment is gone. An entry is removed only if no project references it (registry *and* the venv's
   own receipt), no virtualenv still hardlinks it, and it is older than `--grace-hours` (default 24).
-  A vanished project keeps protecting its packages for `--ttl-days` (default 30). Always try
-  `--dry-run` first.
+  A vanished project keeps protecting its packages for `--ttl-days` (default 30). It also deletes the
+  leftovers of installs that were killed mid-download. Always try `--dry-run` first.
 
 - **`cairn import <file>`** creates the project from a requirements file: specifiers with markers,
   comments, continuation lines, `--hash=` and `-r` includes. Anything cairn cannot honour (`-e`, URLs,
   VCS references, `-c`, index options) is refused up front, every line listed, so the result never silently
   differs from the file.
+- **`cairn adopt [folder] [--dry-run]`** moves existing projects onto cairn. It searches the folder
+  (`--depth`, default 3; hidden folders, `node_modules`, `target` and venvs are skipped), and for each
+  project moves the old `.venv` to `.venv.pre-cairn`, builds a cairn environment from `pyproject.toml`
+  with the **same interpreter the old venv used**, and on any failure puts the old one back and removes
+  files the attempt created, so a project is never left without a working environment. Projects already
+  on cairn are skipped (safe to re-run); unusable manifests such as Poetry's are skipped with the reason,
+  and so are projects with a `poetry.lock`, `pdm.lock` or `Pipfile.lock`, because cairn would pick new
+  versions. Each adopted project gets a `uv.lock`, and the kept `.venv.pre-cairn` carries a `.gitignore`
+  so `git add -A` leaves it alone.
+  `--import-requirements` also adopts folders that only have a `requirements.txt` (this creates a
+  `pyproject.toml`), and `--delete-old` removes each old venv after its project succeeded.
+- **`cairn remove <pkgs>`** and **`cairn upgrade [pkgs]`** edit `pyproject.toml` through `uv` (`uv remove`,
+  `uv lock --upgrade`) and then bring `.venv` in line. Removed packages stay in the store until `gc`.
+  `serve` and `remove` act on the main dependencies; add `--dev` (the `dev` group: test and lint tools) or
+  `--group <name>` to act on a dependency group instead, e.g. `cairn serve --dev pytest`.
+- **`cairn run <command>`** runs a command with `.venv` first on `PATH` and `VIRTUAL_ENV` set. **`cairn export`**
+  prints what is installed as `name==version` lines (from the receipt, so no network). **`cairn stats`**
+  compares the store's size with what your projects would take if each had its own copies.
 - **`cairn doctor [--fix]`** compares the registry with what is really in each environment and reports
   drift, vanished environments, unreadable receipts, dangling links and packages missing from the store.
-  `--fix` repairs the registry; the rest is reported with the command that fixes it. Exits 1 while
-  problems remain.
+  `--fix` repairs the registry and re-links broken environments (it runs `init` for them, which also
+  heals on its own: files that vanished are linked again, entries the store lost are fetched again).
+  The rest is reported. Exits 1 while problems remain.
 
 ### Conflicts
 
@@ -156,7 +190,7 @@ cargo test -p cairn-engine --test e2e -- --ignored
 ## Roadmap
 
 1. Cargo support, behind the same `Ecosystem` trait.
-2. Parallel fetching.
+2. Parallel fetching, dependency groups and extras, editable/VCS dependencies, a custom venv path.
 3. More conflict shapes (transitive against transitive, `requires-python`).
 
 Known limitations are listed in [docs/DESIGN.md](docs/DESIGN.md).
