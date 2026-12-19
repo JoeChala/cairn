@@ -107,6 +107,14 @@ execute -> update registry.
   than the TTL, so a wrong "dead" is softened by the TTL while a wrong "alive" only delays reclamation.
 - GC never touches a venv on disk and never deletes a user's project directory.
 
+## The ecosystem boundary
+The engine asks the ecosystem about files and folders instead of knowing them: where the environment lives
+(`env_dir`), whether a folder is one (`is_environment`), the manifest and lock file names, foreign lock files,
+what `import` can read and how, which folders `adopt` skips, the interpreter an old environment used, and how
+an export line looks. Only `env_dir`, `is_environment` and `manifest_name` are required; the rest default to
+"none". Python's versions live in `cairn-python` (`requirements.rs`, `layout::foreign_packages`,
+`Interpreter::of_environment`). See `docs/ARCHITECTURE.md`, ADR-1.
+
 ## `doctor`, `import` and conflict proposals (`cairn-engine`)
 - **`doctor`** compares the registry (a derived index) with each environment's receipt (the truth), under
   the exclusive store lock. It reports registry drift, vanished or reused environments, unreadable

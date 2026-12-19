@@ -131,7 +131,7 @@ impl Engine {
             }
             match self.decider.decide(&conflict, &proposals) {
                 Decision::Apply(i) if i < proposals.len() => {
-                    snapshot.get_or_insert_with(|| Snapshot::take(manifest));
+                    snapshot.get_or_insert_with(|| Snapshot::take(manifest, eco.lock_name()));
                     let chosen = &proposals[i];
                     rep.event(Event::ApplyingProposal(&chosen.reason));
                     if let Err(e) = eco.editor().add(manifest, &[change_spec(&chosen.change)], popts) {
@@ -163,11 +163,11 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn take(manifest: &ManifestRef) -> Self {
-        // The lock file sits beside the manifest (uv.lock for Python).
-        let lock = manifest.path.with_file_name("uv.lock");
-        let files = [manifest.path.clone(), lock]
-            .into_iter()
+    fn take(manifest: &ManifestRef, lock_name: Option<&str>) -> Self {
+        // The lock file, when the ecosystem has one, sits beside the manifest.
+        let lock = lock_name.map(|n| manifest.path.with_file_name(n));
+        let files = std::iter::once(manifest.path.clone())
+            .chain(lock)
             .map(|p| {
                 let bytes = fs::read(&p).ok();
                 (p, bytes)

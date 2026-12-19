@@ -8,6 +8,7 @@ mod conflicts;
 mod interpreter;
 mod layout;
 mod pylock;
+mod requirements;
 mod tools;
 mod uv;
 
@@ -17,12 +18,13 @@ use std::path::Path;
 
 use cairn_core::{
     EcoError, Ecosystem, EcosystemId, EnvLayout, Fetcher, LockSet, ManifestEditor, ManifestRef, PackageName,
-    Requirement, Requirements, Resolver,
+    Requirement, Requirements, Resolver, StoreKey,
 };
 
 pub use interpreter::Interpreter;
-pub use layout::{entry_script, parse_entry_points, site_packages_rel, EntryPoint, VenvLayout};
+pub use layout::{entry_script, foreign_packages, parse_entry_points, site_packages_rel, EntryPoint, VenvLayout};
 pub use pylock::{parse_pylock, PURE_VARIANT};
+pub use requirements::parse_requirements_file;
 pub use tools::{UvEditor, UvFetcher, UvResolver};
 pub use uv::{classify, Uv, UvFailure};
 
@@ -94,6 +96,58 @@ impl Ecosystem for PythonEcosystem {
 
     fn propose(&self, c: &cairn_core::Conflict, req: &Requirements) -> Vec<cairn_core::Proposal> {
         conflicts::propose(c, req)
+    }
+
+    fn env_dir(&self) -> &str {
+        ".venv"
+    }
+
+    fn is_environment(&self, path: &Path) -> bool {
+        path.join("pyvenv.cfg").is_file()
+    }
+
+    fn manifest_name(&self) -> &str {
+        MANIFEST
+    }
+
+    fn lock_name(&self) -> Option<&str> {
+        Some("uv.lock")
+    }
+
+    fn foreign_packages(&self, env: &Path) -> usize {
+        layout::foreign_packages(env)
+    }
+
+    fn foreign_locks(&self) -> &[&str] {
+        &["poetry.lock", "pdm.lock", "Pipfile.lock"]
+    }
+
+    fn import_source(&self, dir: &Path) -> Option<std::path::PathBuf> {
+        let file = dir.join("requirements.txt");
+        file.is_file().then_some(file)
+    }
+
+    fn parse_import(&self, file: &Path) -> Result<Vec<String>, EcoError> {
+        requirements::parse_requirements_file(file)
+    }
+
+    fn environment_interpreter(&self, env: &Path) -> Option<String> {
+        Interpreter::of_environment(env)
+    }
+
+    fn skip_dirs(&self) -> &[&str] {
+        &[
+            "node_modules",
+            "target",
+            "__pycache__",
+            "site-packages",
+            "dist",
+            "build",
+        ]
+    }
+
+    fn export_line(&self, key: &StoreKey) -> String {
+        format!("{}=={}", key.name.as_str(), key.version)
     }
 
     fn read_requirements(&self, m: &ManifestRef) -> Result<Requirements, EcoError> {

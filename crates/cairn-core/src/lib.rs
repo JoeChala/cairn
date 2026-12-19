@@ -115,6 +115,47 @@ pub trait Ecosystem: Send + Sync {
     fn env(&self) -> &dyn EnvLayout;
     fn editor(&self) -> &dyn ManifestEditor;
 
+    // ----- what the engine needs to know about this ecosystem's files and folders -----
+
+    /// The project's environment folder, relative to the project (Python: `.venv`).
+    fn env_dir(&self) -> &str;
+    /// Is `path` a working environment of this ecosystem (Python: it has a `pyvenv.cfg`)?
+    fn is_environment(&self, path: &Path) -> bool;
+    /// File name of the manifest cairn edits (Python: `pyproject.toml`).
+    fn manifest_name(&self) -> &str;
+    /// File the resolver writes next to the manifest (Python: `uv.lock`); removed again if a first run fails.
+    fn lock_name(&self) -> Option<&str> {
+        None
+    }
+    /// How many packages `env` holds that cairn did not put there.
+    fn foreign_packages(&self, _env: &Path) -> usize {
+        0
+    }
+    /// Other tools' lock files; cairn resolves on its own and would not honour their pins.
+    fn foreign_locks(&self) -> &[&str] {
+        &[]
+    }
+    /// A file other than the manifest that `import` can build a project from (Python: `requirements.txt`).
+    fn import_source(&self, _dir: &Path) -> Option<PathBuf> {
+        None
+    }
+    /// Reads such a file into requirement specifiers, or says exactly what it cannot handle.
+    fn parse_import(&self, _file: &Path) -> Result<Vec<String>, EcoError> {
+        Err(EcoError("importing is not supported for this language".into()))
+    }
+    /// The interpreter an existing environment runs on, when that can be told.
+    fn environment_interpreter(&self, _env: &Path) -> Option<String> {
+        None
+    }
+    /// Folder names `adopt` never searches (vendored code, caches, build output).
+    fn skip_dirs(&self) -> &[&str] {
+        &[]
+    }
+    /// One line of an exported list of what is installed.
+    fn export_line(&self, key: &StoreKey) -> String {
+        format!("{} {}", key.name.as_str(), key.version)
+    }
+
     /// Ways to edit the manifest so `c` goes away, best first. Empty when this ecosystem cannot tell.
     fn propose(&self, _c: &Conflict, _req: &Requirements) -> Vec<Proposal> {
         Vec::new()

@@ -127,6 +127,32 @@ impl EnvLayout for VenvLayout {
     }
 }
 
+/// How many packages `env` holds, ignoring the tooling every `python -m venv` ships with.
+/// A rough count from the `*.dist-info` / `*.egg-info` folders in `lib/python*/site-packages`.
+pub fn foreign_packages(env: &Path) -> usize {
+    const TOOLING: [&str; 4] = ["pip", "setuptools", "wheel", "pkg_resources"];
+    let Ok(lib) = fs::read_dir(env.join("lib")) else {
+        return 0;
+    };
+    lib.filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("python"))
+        .filter_map(|e| fs::read_dir(e.path().join("site-packages")).ok())
+        .flat_map(|rd| rd.filter_map(Result::ok))
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let stem = name
+                .strip_suffix(".dist-info")
+                .or_else(|| name.strip_suffix(".egg-info"))?;
+            let pkg = stem
+                .rsplit_once('-')
+                .map_or(stem, |(n, _)| n)
+                .to_lowercase()
+                .replace('-', "_");
+            (!TOOLING.contains(&pkg.as_str())).then_some(())
+        })
+        .count()
+}
+
 /// `lib/pythonX.Y/site-packages`, relative to the env root.
 pub fn site_packages_rel(env: &EnvRoot) -> Result<PathBuf, EcoError> {
     let lib = env.0.join("lib");

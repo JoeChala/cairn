@@ -15,7 +15,7 @@ use cairn_core::{
 };
 use cairn_engine::{
     AbortDecider, AdoptOptions, AdoptOutcome, AutoDecider, Engine, EngineError, Event, FileAuditLog, FindingKind,
-    GcOptions, Options, Reporter, Silent, BACKUP_DIR,
+    GcOptions, Options, Reporter, Silent,
 };
 use cairn_link::receipt::Receipt;
 use cairn_link::FsLinker;
@@ -23,6 +23,8 @@ use cairn_python::VenvLayout;
 use cairn_registry::SqliteRegistry;
 use cairn_store::{force_remove_all, FsStore};
 
+/// Where the fake ecosystem's adopt keeps the old environment.
+const BACKUP_DIR: &str = ".venv.pre-cairn";
 const SP: &str = ".venv/lib/python3.12/site-packages";
 
 // ───────────── the fake ecosystem ─────────────
@@ -79,6 +81,35 @@ impl Fake {
 impl Ecosystem for Fake {
     fn id(&self) -> EcosystemId {
         EcosystemId::new("fake")
+    }
+
+    fn env_dir(&self) -> &str {
+        ".venv"
+    }
+    fn is_environment(&self, path: &Path) -> bool {
+        path.join("pyvenv.cfg").is_file()
+    }
+    fn manifest_name(&self) -> &str {
+        "pyproject.toml"
+    }
+    fn foreign_packages(&self, env: &Path) -> usize {
+        cairn_python::foreign_packages(env)
+    }
+    fn foreign_locks(&self) -> &[&str] {
+        &["poetry.lock"]
+    }
+    fn import_source(&self, dir: &Path) -> Option<PathBuf> {
+        let f = dir.join("requirements.txt");
+        f.is_file().then_some(f)
+    }
+    fn parse_import(&self, file: &Path) -> Result<Vec<String>, EcoError> {
+        cairn_python::parse_requirements_file(file)
+    }
+    fn skip_dirs(&self) -> &[&str] {
+        &["node_modules", "target"]
+    }
+    fn export_line(&self, key: &StoreKey) -> String {
+        format!("{}=={}", key.name.as_str(), key.version)
     }
 
     fn propose(&self, _: &cairn_core::Conflict, _: &Requirements) -> Vec<cairn_core::Proposal> {
@@ -1351,7 +1382,7 @@ fn an_existing_backup_or_a_non_venv_dot_venv_is_skipped_untouched_and_the_rest_s
         r[0].1
     );
     assert!(
-        matches!(&r[1].1, AdoptOutcome::Skipped(m) if m.contains("not a virtualenv")),
+        matches!(&r[1].1, AdoptOutcome::Skipped(m) if m.contains("not a working environment")),
         "{:?}",
         r[1].1
     );

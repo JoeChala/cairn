@@ -27,7 +27,7 @@ use cairn_registry::SqliteRegistry;
 use cairn_store::FsStore;
 
 mod adopt;
-pub use adopt::{AdoptEntry, AdoptOptions, AdoptOutcome, BACKUP_DIR};
+pub use adopt::{AdoptEntry, AdoptOptions, AdoptOutcome};
 mod conflict;
 pub use conflict::{change_spec, AbortDecider, AutoDecider, FileAuditLog, NoAudit, MAX_ROUNDS};
 mod doctor;
@@ -35,9 +35,6 @@ pub use doctor::{DoctorReport, Finding, FindingKind};
 mod gc;
 mod import;
 pub use gc::{EntryInfo, GcOptions, GcReport, RemovedEntry};
-pub use import::parse_requirements_file;
-
-pub const ENV_DIR: &str = ".venv";
 
 // ───────────── configuration ─────────────
 
@@ -313,8 +310,8 @@ impl Engine {
         rep: &dyn Reporter,
     ) -> Result<Report, EngineError> {
         let dir = abs(dir)?;
-        refuse_foreign_env(&EnvRoot(dir.join(ENV_DIR)))?; // before a manifest is created for nothing
         let eco = self.ecosystem_for(&dir, opts.lang.as_deref())?;
+        refuse_foreign_env(eco, &EnvRoot(dir.join(eco.env_dir())))?; // before a manifest is created for nothing
         let popts = ProjectOpts {
             interpreter: opts.python.clone(),
             offline: opts.offline,
@@ -337,7 +334,9 @@ impl Engine {
                 if created {
                     // Do not leave a half-made project behind after a failed first `serve`.
                     let _ = fs::remove_file(&manifest.path);
-                    let _ = fs::remove_file(dir.join("uv.lock"));
+                    if let Some(lock) = eco.lock_name() {
+                        let _ = fs::remove_file(dir.join(lock));
+                    }
                 }
                 return Err(e.into());
             }
@@ -376,7 +375,9 @@ impl Engine {
     /// `cairn export`: what is installed in this project's environment, pinned, one per line.
     /// Read from the receipt, so it needs no network and shows exactly what is linked.
     pub fn export(&self, dir: &Path) -> Result<Vec<String>, EngineError> {
-        let env = EnvRoot(abs(dir)?.join(ENV_DIR));
+        let dir = abs(dir)?;
+        let eco = self.ecosystem_for(&dir, None)?;
+        let env = EnvRoot(dir.join(eco.env_dir()));
         let receipt = Receipt::load(&env)?;
         if receipt.project_id.is_none() {
             return Err(EngineError::Io(format!(
@@ -384,12 +385,7 @@ impl Engine {
                 env.0.display()
             )));
         }
-        // shortcut: the `name==version` form is Python's; make this an Ecosystem method with the second ecosystem.
-        Ok(receipt
-            .installed()
-            .iter()
-            .map(|k| format!("{}=={}", k.name.as_str(), k.version))
-            .collect())
+        Ok(receipt.installed().iter().map(|k| eco.export_line(k)).collect())
     }
 
     /// The common start of `remove` and `upgrade`: a project that already has a manifest and a usable venv.
@@ -399,8 +395,8 @@ impl Engine {
         opts: &Options,
     ) -> Result<(PathBuf, &dyn Ecosystem, ManifestRef, ProjectOpts), EngineError> {
         let dir = abs(dir)?;
-        refuse_foreign_env(&EnvRoot(dir.join(ENV_DIR)))?;
         let eco = self.ecosystem_for(&dir, opts.lang.as_deref())?;
+        refuse_foreign_env(eco, &EnvRoot(dir.join(eco.env_dir())))?;
         let manifest = eco.detect(&dir).ok_or_else(|| EngineError::NoManifest(dir.clone()))?;
         let popts = ProjectOpts {
             interpreter: opts.python.clone(),
@@ -436,11 +432,11 @@ impl Engine {
         opts: &Options,
         rep: &dyn Reporter,
     ) -> Result<Report, EngineError> {
-        let env = EnvRoot(dir.join(ENV_DIR));
+        let env = EnvRoot(dir.join(eco.env_dir()));
 
-        // 1. The environment itself. Never clobber a directory that is not a venv.
+        // 1. The environment itself. Never clobber a directory that is not an environment.
         let mut env_created = false;
-        if !env.0.join("pyvenv.cfg").is_file() {
+        if !eco.is_environment(&env.0) {
             if env.0.exists() && fs::read_dir(&env.0).map(|mut d| d.next().is_some()).unwrap_or(true) {
                 return Err(EngineError::NotAnEnvironment(env.0.clone()));
             }
@@ -453,7 +449,7 @@ impl Engine {
             rep.event(Event::CreatedEnv(&env.0));
             env_created = true;
         }
-        refuse_foreign_env(&env)?;
+        refuse_foreign_env(eco, &env)?;
 
         // 2. One cairn per project at a time.
         let _project_lock = lock_project(&env)?;
@@ -605,9 +601,9 @@ impl Engine {
 }
 
 /// A venv with packages in it that cairn did not put there: refuse before touching anything.
-fn refuse_foreign_env(env: &EnvRoot) -> Result<(), EngineError> {
-    if env.0.join("pyvenv.cfg").is_file() && !Receipt::path(env).is_file() {
-        let packages = foreign_packages(&env.0);
+fn refuse_foreign_env(eco: &dyn Ecosystem, env: &EnvRoot) -> Result<(), EngineError> {
+    if eco.is_environment(&env.0) && !Receipt::path(env).is_file() {
+        let packages = eco.foreign_packages(&env.0);
         if packages > 0 {
             return Err(EngineError::ForeignEnvironment {
                 path: env.0.clone(),
@@ -616,32 +612,6 @@ fn refuse_foreign_env(env: &EnvRoot) -> Result<(), EngineError> {
         }
     }
     Ok(())
-}
-
-/// How many packages `env` holds, ignoring the tooling every `python -m venv` ships with.
-/// A rough count from the `*.dist-info` / `*.egg-info` folders in `lib/python*/site-packages`.
-fn foreign_packages(env: &Path) -> usize {
-    const TOOLING: [&str; 4] = ["pip", "setuptools", "wheel", "pkg_resources"];
-    let Ok(lib) = fs::read_dir(env.join("lib")) else {
-        return 0;
-    };
-    lib.filter_map(Result::ok)
-        .filter(|e| e.file_name().to_string_lossy().starts_with("python"))
-        .filter_map(|e| fs::read_dir(e.path().join("site-packages")).ok())
-        .flat_map(|rd| rd.filter_map(Result::ok))
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let stem = name
-                .strip_suffix(".dist-info")
-                .or_else(|| name.strip_suffix(".egg-info"))?;
-            let pkg = stem
-                .rsplit_once('-')
-                .map_or(stem, |(n, _)| n)
-                .to_lowercase()
-                .replace('-', "_");
-            (!TOOLING.contains(&pkg.as_str())).then_some(())
-        })
-        .count()
 }
 
 fn abs(p: &Path) -> Result<PathBuf, EngineError> {

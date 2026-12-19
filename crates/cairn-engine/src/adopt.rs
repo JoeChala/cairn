@@ -20,26 +20,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use cairn_core::EnvRoot;
+use cairn_core::{Ecosystem, EnvRoot};
 use cairn_link::receipt::Receipt;
 
-use crate::{Engine, EngineError, Event, Options, Reporter, ENV_DIR};
+use crate::{Engine, EngineError, Event, Options, Reporter};
 
-/// Where the previous environment is kept.
-pub const BACKUP_DIR: &str = ".venv.pre-cairn";
-
-/// Directories never searched. Hidden directories and anything that is itself a venv are skipped too.
-/// Lock files of other tools. cairn resolves afresh from pyproject.toml, so it would change these pins.
-const OTHER_LOCKS: [&str; 3] = ["poetry.lock", "pdm.lock", "Pipfile.lock"];
-
-const SKIP_DIRS: [&str; 6] = [
-    "node_modules",
-    "target",
-    "__pycache__",
-    "site-packages",
-    "dist",
-    "build",
-];
+/// Where the previous environment is kept: the environment folder's name plus `.pre-cairn`.
+fn backup_name(eco: &dyn Ecosystem) -> String {
+    format!("{}.pre-cairn", eco.env_dir())
+}
 
 #[derive(Clone, Debug)]
 pub struct AdoptOptions {
@@ -106,55 +95,68 @@ impl Engine {
             return Err(EngineError::Io(format!("{} is not a directory", root.display())));
         }
         let root = crate::abs(root)?;
+        let eco = self.ecosystem_for(&root, opts.lang.as_deref())?; // one ecosystem per run
         let mut dirs = Vec::new();
-        discover(&root, 0, a.max_depth, &mut dirs);
+        discover(eco, &root, 0, a.max_depth, &mut dirs);
         dirs.sort();
 
         Ok(dirs
             .into_iter()
             .map(|dir| {
                 rep.event(Event::Adopting(&dir));
-                let outcome = self.adopt_one(&dir, a, opts, rep);
+                let outcome = self.adopt_one(eco, &dir, a, opts, rep);
                 AdoptEntry { dir, outcome }
             })
             .collect())
     }
 
-    fn adopt_one(&self, dir: &Path, a: &AdoptOptions, opts: &Options, rep: &dyn Reporter) -> AdoptOutcome {
-        let eco = match self.ecosystem_for(dir, opts.lang.as_deref()) {
-            Ok(e) => e,
-            Err(e) => return AdoptOutcome::Skipped(e.to_string()),
-        };
-        let env = dir.join(ENV_DIR);
-        let backup = dir.join(BACKUP_DIR);
-        let requirements = dir.join("requirements.txt");
+    fn adopt_one(
+        &self,
+        eco: &dyn Ecosystem,
+        dir: &Path,
+        a: &AdoptOptions,
+        opts: &Options,
+        rep: &dyn Reporter,
+    ) -> AdoptOutcome {
+        let env_name = eco.env_dir();
+        let env = dir.join(env_name);
+        let backup_name = backup_name(eco);
+        let backup = dir.join(&backup_name);
 
-        let from_requirements = match eco.detect(dir) {
+        // Either a manifest we can read, or (opt-in) a file we can build one from.
+        let import_from = match eco.detect(dir) {
             Some(m) => {
                 if let Err(e) = eco.read_requirements(&m) {
                     return AdoptOutcome::Skipped(format!("cannot use the manifest: {}", e.0));
                 }
-                false
+                None
             }
-            None if !requirements.is_file() => return AdoptOutcome::Skipped("no manifest".into()),
-            None if !a.import_requirements => {
-                return AdoptOutcome::Skipped(
-                    "only a requirements.txt; use --import-requirements (creates a pyproject.toml) or run `cairn import` there"
-                        .into(),
-                )
-            }
-            None => true,
+            None => match eco.import_source(dir) {
+                None => return AdoptOutcome::Skipped("no manifest".into()),
+                Some(src) if !a.import_requirements => {
+                    let name = src
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    return AdoptOutcome::Skipped(format!(
+                        "only a {name}; use --import-requirements (creates a {}) or run `cairn import` there",
+                        eco.manifest_name()
+                    ));
+                }
+                Some(src) => Some(src),
+            },
         };
+        let from_requirements = import_from.is_some();
 
         if Receipt::path(&EnvRoot(env.clone())).is_file() {
             return AdoptOutcome::AlreadyAdopted;
         }
-        if let Some(lock) = OTHER_LOCKS.iter().find(|l| dir.join(l).is_file()) {
-            // `init` refuses a venv it did not make, so the way in has to move that aside first.
+        if let Some(lock) = eco.foreign_locks().iter().find(|l| dir.join(l).is_file()) {
+            // `init` refuses an environment it did not make, so the way in has to move that aside first.
             let way_in = if env.exists() {
-                "move .venv aside (`mv .venv .venv.pre-cairn`) and run `cairn init` there"
+                format!("move {env_name} aside (`mv {env_name} {backup_name}`) and run `cairn init` there")
             } else {
-                "run `cairn init` there"
+                "run `cairn init` there".to_string()
             };
             return AdoptOutcome::Skipped(format!(
                 "has a {lock}; cairn would pick versions afresh and may change them. If that is what you want, {way_in}"
@@ -162,11 +164,11 @@ impl Engine {
         }
         let replaces_venv = env.exists();
         if replaces_venv {
-            if !env.join("pyvenv.cfg").is_file() {
-                return AdoptOutcome::Skipped(format!("{ENV_DIR} exists but is not a virtualenv"));
+            if !eco.is_environment(&env) {
+                return AdoptOutcome::Skipped(format!("{env_name} exists but is not a working environment"));
             }
             if backup.exists() {
-                return AdoptOutcome::Skipped(format!("{BACKUP_DIR} already exists; remove or rename it first"));
+                return AdoptOutcome::Skipped(format!("{backup_name} already exists; remove or rename it first"));
             }
         }
 
@@ -174,7 +176,7 @@ impl Engine {
         let python = opts
             .python
             .clone()
-            .or_else(|| replaces_venv.then(|| old_interpreter(&env)).flatten());
+            .or_else(|| replaces_venv.then(|| eco.environment_interpreter(&env)).flatten());
 
         if a.dry_run {
             return AdoptOutcome::WouldAdopt {
@@ -185,8 +187,8 @@ impl Engine {
         }
 
         // What this attempt may create, so a failure can remove exactly that.
-        let new_files: Vec<PathBuf> = ["pyproject.toml", "uv.lock"]
-            .into_iter()
+        let new_files: Vec<PathBuf> = std::iter::once(eco.manifest_name())
+            .chain(eco.lock_name())
             .map(|f| dir.join(f))
             .filter(|p| !p.exists())
             .collect();
@@ -194,14 +196,14 @@ impl Engine {
         if replaces_venv {
             if let Err(e) = fs::rename(&env, &backup) {
                 return AdoptOutcome::Failed {
-                    error: format!("could not move {ENV_DIR} aside: {e}"),
+                    error: format!("could not move {env_name} aside: {e}"),
                     restored: true, // nothing was changed
                 };
             }
         }
 
         if replaces_venv {
-            // `.venv.pre-cairn` is not matched by the usual `.venv/` ignore rule; keep `git add -A` away from it.
+            // The backup's name is not matched by the usual `.venv/` ignore rule; keep `git add -A` away from it.
             let _ = fs::write(backup.join(".gitignore"), "*\n");
         }
 
@@ -209,8 +211,8 @@ impl Engine {
             python: python.clone(),
             ..opts.clone()
         };
-        let result = if from_requirements {
-            self.import(dir, &requirements, &tuned, rep)
+        let result = if let Some(source) = &import_from {
+            self.import(dir, source, &tuned, rep)
         } else {
             self.init(dir, &tuned, rep)
         };
@@ -245,11 +247,11 @@ impl Engine {
 }
 
 /// Folders that look like projects, searched up to `max_depth` levels down.
-fn discover(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) {
-    if dir.join("pyvenv.cfg").is_file() {
-        return; // this folder is a virtualenv
+fn discover(eco: &dyn Ecosystem, dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) {
+    if eco.is_environment(dir) {
+        return; // this folder is an environment, not a project
     }
-    if dir.join("pyproject.toml").is_file() || dir.join("requirements.txt").is_file() {
+    if eco.detect(dir).is_some() || eco.import_source(dir).is_some() {
         out.push(dir.to_path_buf());
     }
     if depth >= max_depth {
@@ -259,59 +261,22 @@ fn discover(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) 
     for entry in rd.filter_map(Result::ok) {
         let name = entry.file_name().to_string_lossy().into_owned();
         let is_real_dir = entry.file_type().is_ok_and(|t| t.is_dir()); // symlinks are not followed
-        if is_real_dir && !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_str()) {
-            discover(&entry.path(), depth + 1, max_depth, out);
+        if is_real_dir && !name.starts_with('.') && !eco.skip_dirs().contains(&name.as_str()) {
+            discover(eco, &entry.path(), depth + 1, max_depth, out);
         }
     }
-}
-
-/// The interpreter an existing virtualenv runs on: the real file behind `bin/python`, else the
-/// `major.minor` from `pyvenv.cfg`.
-fn old_interpreter(env: &Path) -> Option<String> {
-    if let Ok(p) = fs::canonicalize(env.join("bin/python")) {
-        return Some(p.to_string_lossy().into_owned());
-    }
-    let cfg = fs::read_to_string(env.join("pyvenv.cfg")).ok()?;
-    let version = cfg.lines().find_map(|l| {
-        let (k, v) = l.split_once('=')?;
-        matches!(k.trim(), "version_info" | "version").then(|| v.trim().to_string())
-    })?;
-    let mut parts = version.split('.');
-    Some(format!("{}.{}", parts.next()?, parts.next()?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cairn_python::PythonEcosystem;
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("cairn-adopt-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
-    }
-
-    #[test]
-    fn the_interpreter_is_the_real_file_behind_bin_python() {
-        let d = tmp("interp-real");
-        fs::create_dir_all(d.join("bin")).unwrap();
-        fs::write(d.join("real-python"), "").unwrap();
-        std::os::unix::fs::symlink(d.join("real-python"), d.join("bin/python")).unwrap();
-        let got = old_interpreter(&d).unwrap();
-        assert!(got.ends_with("real-python"), "{got}");
-        let _ = fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn without_a_usable_binary_the_version_comes_from_pyvenv_cfg() {
-        let d = tmp("interp-cfg");
-        fs::write(d.join("pyvenv.cfg"), "home = /usr/bin\nversion_info = 3.11.4.final.0\n").unwrap();
-        assert_eq!(old_interpreter(&d).as_deref(), Some("3.11"));
-        fs::write(d.join("pyvenv.cfg"), "home = /usr/bin\nversion = 3.12.3\n").unwrap();
-        assert_eq!(old_interpreter(&d).as_deref(), Some("3.12"));
-        fs::write(d.join("pyvenv.cfg"), "nothing useful\n").unwrap();
-        assert_eq!(old_interpreter(&d), None);
-        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -335,7 +300,7 @@ mod tests {
         fs::write(r.join("venv-like/pyproject.toml"), "").unwrap();
 
         let mut found = Vec::new();
-        discover(&r, 0, 3, &mut found);
+        discover(&PythonEcosystem::default(), &r, 0, 3, &mut found);
         let rel: Vec<_> = {
             let mut v: Vec<_> = found
                 .iter()
@@ -351,7 +316,7 @@ mod tests {
         );
 
         let mut deeper = Vec::new();
-        discover(&r, 0, 4, &mut deeper);
+        discover(&PythonEcosystem::default(), &r, 0, 4, &mut deeper);
         assert_eq!(
             deeper.len(),
             3,
@@ -359,7 +324,7 @@ mod tests {
         );
 
         let mut shallow = Vec::new();
-        discover(&r, 0, 1, &mut shallow);
+        discover(&PythonEcosystem::default(), &r, 0, 1, &mut shallow);
         assert_eq!(shallow.len(), 1, "only `a` is within one level");
         let _ = fs::remove_dir_all(&r);
     }
