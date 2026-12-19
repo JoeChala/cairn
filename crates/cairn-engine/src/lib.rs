@@ -29,7 +29,9 @@ mod doctor;
 pub use doctor::{DoctorReport, Finding, FindingKind};
 mod gc;
 mod import;
+mod verify;
 pub use gc::{EntryInfo, GcOptions, GcReport, RemovedEntry};
+pub use verify::{DamagedEntry, VerifyReport};
 
 // ───────────── configuration ─────────────
 

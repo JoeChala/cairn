@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use cairn_core::{Conflict, Decider, Decision, LinkMode, Proposal};
 use cairn_engine::{
     change_spec, AdoptEntry, AdoptOptions, AdoptOutcome, AutoDecider, DoctorReport, EntryInfo, Event, FindingKind,
-    GcOptions, GcReport, Options, Report, Reporter,
+    GcOptions, GcReport, Options, Report, Reporter, VerifyReport,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -141,6 +141,12 @@ enum Command {
         /// Repair what is safe to repair (registry rows); everything else is only reported.
         #[arg(long)]
         fix: bool,
+    },
+    /// Re-hash every store entry against the hashes recorded when it was stored.
+    Verify {
+        /// Record the current contents of entries that have no hashes yet (stored by an older cairn).
+        #[arg(long)]
+        baseline: bool,
     },
     /// List what is in the shared store and how much of it is in use.
     Ls {
@@ -435,6 +441,14 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             return Ok(());
         }
+        Command::Verify { baseline } => {
+            let r = engine.verify(baseline)?;
+            println!("{}", verify_summary(&r));
+            if !r.damaged.is_empty() {
+                return Err(format!("{} damaged entr(ies)", r.damaged.len()).into());
+            }
+            return Ok(());
+        }
         Command::Ls { unused, ttl_days } => {
             print!("{}", ls_table(&engine.list(days(ttl_days))?, unused));
             return Ok(());
@@ -442,6 +456,43 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     };
     println!("{}", summary(&report, requested));
     Ok(())
+}
+
+fn verify_summary(r: &VerifyReport) -> String {
+    let mut s = String::new();
+    for d in &r.damaged {
+        let k = &d.key;
+        s += &format!(
+            "DAMAGED {}/{} {} ({})\n",
+            k.eco.as_str(),
+            k.name.as_str(),
+            k.version,
+            k.variant.0
+        );
+        for (what, files) in [
+            ("changed", &d.changed),
+            ("missing", &d.missing),
+            ("unexpected", &d.extra),
+        ] {
+            for f in files.iter().take(5) {
+                s += &format!("    {what}: {f}\n");
+            }
+            if files.len() > 5 {
+                s += &format!("    ... and {} more {what}\n", files.len() - 5);
+            }
+        }
+    }
+    s += &format!("checked {} entr(ies): {} damaged", r.checked, r.damaged.len());
+    if !r.unverified.is_empty() {
+        s += &format!(
+            ", {} without recorded hashes (run `cairn verify --baseline` to trust them as they are now)",
+            r.unverified.len()
+        );
+    }
+    if r.baselined > 0 {
+        s += &format!(", {} given a baseline", r.baselined);
+    }
+    s
 }
 
 fn doctor_summary(r: &DoctorReport, fix: bool) -> String {

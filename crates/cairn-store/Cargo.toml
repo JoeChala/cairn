@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 cairn-core = { path = "../cairn-core" }
+sha2 = "0.10"
 
 [lints]
 workspace = true

@@ -3,7 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cairn_core::{EcosystemId, PackageName, Store, StoreKey, Variant};
+use cairn_core::{EcosystemId, Integrity, PackageName, Store, StoreKey, Variant};
 use cairn_store::{force_remove_all, FsStore};
 
 static N: AtomicU64 = AtomicU64::new(0);
@@ -201,4 +201,62 @@ fn shared_locks_coexist() {
     let b = store.lock_shared().unwrap();
     drop((a, b));
     let _x = store.lock_exclusive().unwrap(); // acquirable once the shared locks are gone
+}
+
+fn damage(file: &Path, body: &str) {
+    fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap(); // what a root-run tool could do
+    fs::write(file, body).unwrap();
+}
+
+#[test]
+fn a_fresh_entry_verifies_and_a_flipped_byte_is_found() {
+    let t = TempDir::new();
+    let store = FsStore::open(&t.0).unwrap();
+    let k = key("six", "1.17.0");
+    insert(&store, &k, &[("six.py", "a = 1"), ("six/data.txt", "hello")]);
+    let lock = store.lock_shared().unwrap();
+    assert_eq!(store.verify(&k, &lock).unwrap(), Integrity::Intact);
+
+    let root = store.get(&k).unwrap().root;
+    damage(&root.join("six.py"), "a = 2");
+    fs::set_permissions(root.join("six"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_file(root.join("six/data.txt")).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(root.join("new.py"), "").unwrap();
+    assert_eq!(
+        store.verify(&k, &lock).unwrap(),
+        Integrity::Damaged {
+            changed: vec!["six.py".into()],
+            missing: vec!["six/data.txt".into()],
+            extra: vec!["new.py".into()],
+        }
+    );
+}
+
+#[test]
+fn an_entry_without_hashes_is_unverified_until_a_baseline_is_recorded() {
+    let t = TempDir::new();
+    let store = FsStore::open(&t.0).unwrap();
+    let k = key("old", "1.0");
+    insert(&store, &k, &[("old.py", "x")]);
+    fs::remove_dir_all(t.0.join(".manifests")).unwrap(); // as if stored by a cairn without hashes
+    let lock = store.lock_shared().unwrap();
+    assert_eq!(store.verify(&k, &lock).unwrap(), Integrity::Unverified);
+    store.record_baseline(&k, &lock).unwrap();
+    assert_eq!(store.verify(&k, &lock).unwrap(), Integrity::Intact);
+}
+
+#[test]
+fn removing_an_entry_removes_its_hashes_too() {
+    let t = TempDir::new();
+    let store = FsStore::open(&t.0).unwrap();
+    let k = key("gone", "1.0");
+    insert(&store, &k, &[("g.py", "x")]);
+    assert!(t.0.join(".manifests/python/gone/1.0/py3-none-any.sha256").is_file());
+    store.remove(&k, &store.lock_exclusive().unwrap()).unwrap();
+    assert!(
+        !t.0.join(".manifests/python").exists(),
+        "empty manifest dirs are pruned"
+    );
+    assert!(store.keys().unwrap().is_empty(), ".manifests is not an ecosystem");
 }

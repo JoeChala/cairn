@@ -85,7 +85,7 @@ Ordered by value. D1 to D3 have full ADRs in section 5.
 |---|---|---|---|
 | D1 | Move language knowledge from the engine into `Ecosystem` | **Done (ADR-1).** The engine is no longer Python-aware in code; five error-message sentences remain | Medium |
 | D2 | Take the composition root and the `Receipt` type out of the engine | **Done (ADR-2).** The engine depends on `cairn-core` only | Small to medium |
-| D3 | Record per-file hashes in the store | No integrity check exists; a hardlink shared by every project is one bad write from corrupting all of them | Medium |
+| D3 | Record per-file hashes in the store | **Done (ADR-3), without `--repair`.** Was: no integrity check exists; a hardlink shared by every project is one bad write from corrupting all of them | Medium |
 | D4 | Store each project's link mode in the registry | `gc` can break a moved symlink-mode project (documented limit) | Small |
 | D5 | Split `Engine::sync` (157 lines, ten jobs) into named steps | Hardest function to change safely; every feature touched it | Small |
 | D6 | Check the `uv` version at startup | Resolver relies on uv's `pylock.toml` output and error text; an unsupported uv fails confusingly | Small |
@@ -232,7 +232,7 @@ fallback if that gets awkward.
   is enough because the backup is a legacy venv, not a store entry with read-only directories.
 ### ADR-3: Record per-file hashes when an entry enters the store
 
-**Status:** Proposed  **Date:** 2026-12-19  **Deciders:** project owner
+**Status:** Accepted, implemented  **Date:** 2026-12-19  **Deciders:** project owner
 
 **Context.** Every project hardlinks the same inode, so a single write through one venv changes the file for all of
 them. The store protects against this with read-only permission bits, which `root` ignores (containers). Nothing
@@ -259,6 +259,17 @@ one more thing to keep in step with the store layout. Revisit if per-file hashin
 1. [ ] Add the manifest writer to `FsStore::commit` and a `Store::verify(key)` method.
 2. [ ] `cairn verify [--repair]`; unit test with a flipped byte.
 3. [ ] Document the root-user caveat in the README.
+
+**Outcome (what was actually built).** Items 1 and 3 done; item 2 partly.
+- `FsStore::commit` hashes the staged tree and writes the manifest after the rename. `Store::verify` and
+  `Store::record_baseline` (both under the shared lock) are new, with an `Integrity` result in core
+  (`Intact`, `Unverified`, `Damaged { changed, missing, extra }`).
+- `cairn verify` checks every entry and exits non-zero on damage. `cairn verify --baseline` records the current
+  contents of entries stored before hashes existed (trust on first use). `gc` removes a manifest with its entry.
+- *`--repair` was not built.* Re-fetching needs the resolver and a decision about entries that projects still
+  link; reporting first is enough to find out whether damage ever happens.
+- *The manifest is not tamper-proof.* It sits beside the entry, so a process that can rewrite files as root can
+  rewrite the manifest too. It catches bit rot, a crashed write and an accidental edit, not an attacker.
 
 ## 6. Not decided here
 

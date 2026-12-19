@@ -1709,3 +1709,43 @@ fn serve_and_remove_pass_the_dependency_group_to_the_editor() {
         [None, Some("dev".to_string()), Some("dev".to_string()), None]
     );
 }
+
+#[test]
+fn verify_finds_a_tampered_store_file_and_baseline_trusts_old_entries() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::new();
+    let a = rig.project("a");
+    rig.serve(&a, &["alpha"]).unwrap();
+    let clean = rig.engine.verify(false).unwrap();
+    assert!(clean.checked > 0 && clean.damaged.is_empty() && clean.unverified.is_empty());
+
+    let key = rig.engine.store().keys().unwrap().remove(0);
+    let file = walk(&rig.engine.store().get(&key).unwrap().root).remove(0);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&file, "tampered").unwrap();
+    let r = rig.engine.verify(false).unwrap();
+    assert_eq!(r.damaged.len(), 1);
+    assert_eq!(r.damaged[0].key, key);
+
+    fs::remove_dir_all(rig.root.join("home/store/.manifests")).unwrap();
+    assert!(rig.engine.verify(false).unwrap().damaged.is_empty());
+    let r = rig.engine.verify(true).unwrap();
+    assert_eq!((r.baselined, r.unverified.len()), (r.checked, 0));
+    assert!(
+        rig.engine.verify(false).unwrap().damaged.is_empty(),
+        "the baseline is now the truth"
+    );
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            out.extend(walk(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}

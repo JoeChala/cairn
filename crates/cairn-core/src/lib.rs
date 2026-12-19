@@ -288,6 +288,24 @@ pub trait Store: Send + Sync {
     /// Only meaningful for hardlink-mode envs: 0 proves nothing for symlink/copy envs, so GC
     /// treats it as a second signal that can only *veto* deletion, never authorise it alone.
     fn external_links(&self, key: &StoreKey) -> Result<Option<u64>, StoreError>;
+    /// Re-hashes an entry against the hashes recorded when it was committed.
+    fn verify(&self, key: &StoreKey, _l: &SharedLock) -> Result<Integrity, StoreError>;
+    /// Records the entry's *current* contents as the expected ones. For entries committed before hashes
+    /// existed (trust on first use), so only run it when you believe the store is intact.
+    fn record_baseline(&self, key: &StoreKey, _l: &SharedLock) -> Result<(), StoreError>;
+}
+
+/// What `Store::verify` found for one entry. Paths are relative to the entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Integrity {
+    Intact,
+    /// No hashes were recorded for this entry, so nothing can be said about it.
+    Unverified,
+    Damaged {
+        changed: Vec<String>,
+        missing: Vec<String>,
+        extra: Vec<String>,
+    },
 }
 
 // ───────────── PORT 3: Linker (mechanics) ─────────────

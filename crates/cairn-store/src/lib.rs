@@ -5,6 +5,7 @@
 //! <root>/.lock                                  advisory lock (flock)
 //! <root>/.staging/<unique>/                     in-progress inserts
 //! <root>/<eco>/<name>/<version>/<variant>/      committed entries
+//! <root>/.manifests/<eco>/<name>/<version>/<variant>.sha256   sha256 of every file, written at commit
 //! ```
 //! Invariants:
 //! * An entry becomes visible only through an atomic `rename` from `.staging`.
@@ -12,6 +13,7 @@
 //!   from a venv by accident.
 //! * Deleting requires an [`ExclusiveLock`]; inserting requires a [`SharedLock`].
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -19,12 +21,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use sha2::{Digest, Sha256};
+
 use cairn_core::{
-    EcosystemId, ExclusiveLock, PackageName, SharedLock, Staging, Store, StoreError, StoreKey, StoredArtifact, Variant,
+    EcosystemId, ExclusiveLock, Integrity, PackageName, SharedLock, Staging, Store, StoreError, StoreKey,
+    StoredArtifact, Variant,
 };
 
 const STAGING_DIR: &str = ".staging";
 const LOCK_FILE: &str = ".lock";
+const MANIFEST_DIR: &str = ".manifests";
 
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -70,6 +76,29 @@ impl FsStore {
             p.push(part);
         }
         Ok(p)
+    }
+
+    fn manifest_path(&self, key: &StoreKey) -> Result<PathBuf, StoreError> {
+        let entry = self.entry_path(key)?;
+        let rel = entry.strip_prefix(&self.root).expect("entry is under the root");
+        let mut p = self.root.join(MANIFEST_DIR).join(rel);
+        p.as_mut_os_string().push(".sha256");
+        Ok(p)
+    }
+
+    /// Atomic (temp + rename), so a crash leaves no half-written manifest.
+    fn write_manifest(&self, key: &StoreKey, hashes: &BTreeMap<String, String>) -> Result<(), StoreError> {
+        let path = self.manifest_path(key)?;
+        let dir = path.parent().expect("manifest has a parent");
+        fs::create_dir_all(dir).map_err(|e| io_err("create manifest dir", dir, e))?;
+        let text: String = hashes.iter().map(|(f, h)| format!("{h}  {f}\n")).collect();
+        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+        fs::write(&tmp, text)
+            .and_then(|_| fs::rename(&tmp, &path))
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                io_err("write manifest", &path, e)
+            })
     }
 }
 
@@ -140,9 +169,11 @@ impl Store for FsStore {
         // Lock everything below the root first; the root itself must stay writable until the
         // rename because moving a directory to a new parent needs write access to it.
         set_readonly_below(&s.path)?;
+        let hashes = hash_tree(&s.path).map_err(|e| io_err("hash entry", &s.path, e))?;
         match fs::rename(&s.path, &dest) {
             Ok(()) => {
                 set_mode(&dest, |m| m & !0o222)?;
+                self.write_manifest(&s.key, &hashes)?;
                 Ok(StoredArtifact {
                     key: s.key.clone(),
                     root: dest,
@@ -166,6 +197,17 @@ impl Store for FsStore {
             return Ok(());
         }
         force_remove_all(&path).map_err(|e| io_err("remove entry", &path, e))?;
+        let manifest = self.manifest_path(key)?;
+        if fs::remove_file(&manifest).is_ok() {
+            let top = self.root.join(MANIFEST_DIR);
+            let mut cur = manifest.parent().map(Path::to_path_buf);
+            while let Some(dir) = cur {
+                if dir == top || fs::remove_dir(&dir).is_err() {
+                    break;
+                }
+                cur = dir.parent().map(Path::to_path_buf);
+            }
+        }
         // Prune now-empty <version>, <name>, <eco> directories (never the root itself).
         let mut cur = path.parent().map(Path::to_path_buf);
         while let Some(dir) = cur {
@@ -198,6 +240,75 @@ impl Store for FsStore {
             .map_err(|e| io_err("count links", &path, e))?;
         Ok(Some(total))
     }
+
+    fn verify(&self, key: &StoreKey, _l: &SharedLock) -> Result<Integrity, StoreError> {
+        let path = self.entry_path(key)?;
+        let manifest = self.manifest_path(key)?;
+        let text = match fs::read_to_string(&manifest) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Integrity::Unverified),
+            Err(e) => return Err(io_err("read manifest", &manifest, e)),
+        };
+        let expected: BTreeMap<&str, &str> = text
+            .lines()
+            .filter_map(|l| l.split_once("  "))
+            .map(|(h, f)| (f, h))
+            .collect();
+        let actual = hash_tree(&path).map_err(|e| io_err("hash entry", &path, e))?;
+        let mut changed = Vec::new();
+        let mut missing = Vec::new();
+        for (file, hash) in &expected {
+            match actual.get(*file) {
+                None => missing.push(file.to_string()),
+                Some(h) if h != hash => changed.push(file.to_string()),
+                Some(_) => {}
+            }
+        }
+        let extra: Vec<String> = actual
+            .keys()
+            .filter(|f| !expected.contains_key(f.as_str()))
+            .cloned()
+            .collect();
+        Ok(if changed.is_empty() && missing.is_empty() && extra.is_empty() {
+            Integrity::Intact
+        } else {
+            Integrity::Damaged {
+                changed,
+                missing,
+                extra,
+            }
+        })
+    }
+
+    fn record_baseline(&self, key: &StoreKey, _l: &SharedLock) -> Result<(), StoreError> {
+        let path = self.entry_path(key)?;
+        let hashes = hash_tree(&path).map_err(|e| io_err("hash entry", &path, e))?;
+        self.write_manifest(key, &hashes)
+    }
+}
+
+/// sha256 of every regular file below `dir`, keyed by its path relative to `dir`.
+fn hash_tree(dir: &Path) -> io::Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    let mut failure = None;
+    walk_files(dir, &mut |p, _| {
+        if failure.is_some() {
+            return;
+        }
+        let mut hasher = Sha256::new();
+        match File::open(p).and_then(|mut f| io::copy(&mut f, &mut hasher)) {
+            Ok(_) => {
+                let rel = p
+                    .strip_prefix(dir)
+                    .expect("walked from dir")
+                    .to_string_lossy()
+                    .into_owned();
+                out.insert(rel, hasher.finalize().iter().map(|b| format!("{b:02x}")).collect());
+            }
+            Err(e) => failure = Some(e),
+        }
+    })?;
+    failure.map_or(Ok(out), Err)
 }
 
 /// Deletes a tree even if committed read-only (restores write bits first).

@@ -122,6 +122,11 @@ cairn doctor                      # does the registry match reality?
   `--fix` repairs the registry and re-links broken environments (it runs `init` for them, which also
   heals on its own: files that vanished are linked again, entries the store lost are fetched again).
   The rest is reported. Exits 1 while problems remain.
+- **`cairn verify [--baseline]`** re-hashes every store entry against the sha256 hashes recorded when it was
+  stored. Every project shares one copy of each file, so one bad write would damage them all; this finds it.
+  Entries stored by an older cairn have no hashes: `--baseline` records what they hold now. Exits 1 on damage.
+  The hashes sit beside the store, so this catches accidents (bit rot, a tool run as root that edited a file),
+  not someone who is out to fool it. `root` ignores the read-only bits that otherwise guard the store.
 
 ### Conflicts
 
