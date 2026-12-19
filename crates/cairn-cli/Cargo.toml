@@ -13,6 +13,10 @@ path = "src/main.rs"
 [dependencies]
 cairn-core = { path = "../cairn-core" }
 cairn-engine = { path = "../cairn-engine" }
+cairn-store = { path = "../cairn-store" }
+cairn-link = { path = "../cairn-link" }
+cairn-registry = { path = "../cairn-registry" }
+cairn-python = { path = "../cairn-python" }
 clap = { version = "4", features = ["derive"] }
 
 [lints]

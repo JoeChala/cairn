@@ -21,7 +21,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use cairn_core::{Ecosystem, EnvRoot};
-use cairn_link::receipt::Receipt;
 
 use crate::{Engine, EngineError, Event, Options, Reporter};
 
@@ -148,7 +147,7 @@ impl Engine {
         };
         let from_requirements = import_from.is_some();
 
-        if Receipt::path(&EnvRoot(env.clone())).is_file() {
+        if self.receipts.path(&EnvRoot(env.clone())).is_file() {
             return AdoptOutcome::AlreadyAdopted;
         }
         if let Some(lock) = eco.foreign_locks().iter().find(|l| dir.join(l).is_file()) {
@@ -221,7 +220,7 @@ impl Engine {
             Ok(report) => {
                 let kept = replaces_venv && !a.delete_old;
                 if replaces_venv && a.delete_old {
-                    let _ = cairn_store::force_remove_all(&backup);
+                    let _ = fs::remove_dir_all(&backup);
                 }
                 AdoptOutcome::Adopted {
                     total: report.total,

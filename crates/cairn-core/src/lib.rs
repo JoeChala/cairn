@@ -322,6 +322,51 @@ pub trait Linker: Send + Sync {
     fn remove(&self, env: &EnvRoot, outcome: &LinkOutcome) -> Result<(), LinkError>;
 }
 
+/// What cairn put in one environment: the ground truth for removal, GC and `doctor`.
+/// A plain value; reading and writing it is the `Receipts` port.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Receipt {
+    pub project_id: Option<ProjectId>,
+    entries: BTreeMap<StoreKey, LinkOutcome>,
+}
+
+impl Receipt {
+    pub fn new(project_id: Option<ProjectId>) -> Self {
+        Self {
+            project_id,
+            entries: BTreeMap::new(),
+        }
+    }
+    pub fn record(&mut self, key: StoreKey, outcome: LinkOutcome) {
+        self.entries.insert(key, outcome);
+    }
+    /// Removes and returns an entry, so the caller can hand it to `Linker::remove`.
+    pub fn take(&mut self, key: &StoreKey) -> Option<LinkOutcome> {
+        self.entries.remove(key)
+    }
+    pub fn installed(&self) -> BTreeSet<StoreKey> {
+        self.entries.keys().cloned().collect()
+    }
+    pub fn entries(&self) -> impl Iterator<Item = (&StoreKey, &LinkOutcome)> {
+        self.entries.iter()
+    }
+}
+
+// ───────────── PORT 3b: Receipts (per-environment record) ─────────────
+pub trait Receipts: Send + Sync {
+    fn path(&self, env: &EnvRoot) -> PathBuf;
+    /// A missing receipt is an empty one (fresh env); an unreadable or newer-format one is an error.
+    fn load(&self, env: &EnvRoot) -> Result<Receipt, LinkError>;
+    /// Atomic: a crash leaves the old receipt or the new one, never half of one.
+    fn save(&self, env: &EnvRoot, receipt: &Receipt) -> Result<(), LinkError>;
+    /// Recorded files that are missing, or symlinks whose target is gone.
+    fn dangling(&self, env: &EnvRoot, receipt: &Receipt) -> Vec<PathBuf>;
+    /// Entries with a recorded file that is gone. Dropping them from the receipt lets the next plan link
+    /// them again. A lost *store* entry is not listed: the plan fetches it by itself, and the links the
+    /// venv holds are still good (a hardlink keeps the data alive), so they must not be torn up first.
+    fn broken(&self, env: &EnvRoot, receipt: &Receipt) -> Vec<StoreKey>;
+}
+
 // ───────────── PORT 4: Registry (derived index, rebuildable) ─────────────
 #[derive(Clone, Debug)]
 pub struct ProjectRecord {

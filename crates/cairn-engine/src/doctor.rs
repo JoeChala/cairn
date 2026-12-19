@@ -16,7 +16,6 @@
 use std::collections::BTreeSet;
 
 use cairn_core::{ProjectRecord, StoreKey};
-use cairn_link::receipt::Receipt;
 
 use crate::{Engine, EngineError, Options, Silent};
 
@@ -93,11 +92,11 @@ impl Engine {
                 })
             };
 
-            if !Receipt::path(&p.env).is_file() {
+            if !self.receipts.path(&p.env).is_file() {
                 found(FindingKind::EnvGone, false);
                 continue;
             }
-            let receipt = match Receipt::load(&p.env) {
+            let receipt = match self.receipts.load(&p.env) {
                 Ok(r) => r,
                 Err(e) => {
                     found(FindingKind::ReceiptUnreadable(e.0), false);
@@ -125,7 +124,7 @@ impl Engine {
                     fixed,
                 );
             }
-            let dangling = receipt.dangling(&p.env).len();
+            let dangling = self.receipts.dangling(&p.env, &receipt).len();
             if dangling > 0 {
                 found(FindingKind::Dangling(dangling), false);
             }

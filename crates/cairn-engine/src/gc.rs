@@ -20,8 +20,7 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use cairn_core::{plan_gc, FsProbe, GcPolicy, ProjectId, ProjectRecord, StoreKey};
-use cairn_link::receipt::Receipt;
+use cairn_core::{plan_gc, FsProbe, GcPolicy, ProjectId, ProjectRecord, Receipts, StoreKey};
 
 use crate::{Engine, EngineError};
 
@@ -161,7 +160,7 @@ impl Engine {
         let mut refs: BTreeMap<ProjectId, BTreeSet<StoreKey>> = BTreeMap::new();
         for p in &projects {
             let mut set = self.registry.referenced_keys(&p.id)?;
-            if let Ok(receipt) = Receipt::load(&p.env) {
+            if let Ok(receipt) = self.receipts.load(&p.env) {
                 set.extend(receipt.installed());
             }
             refs.insert(p.id.clone(), set);
@@ -169,6 +168,7 @@ impl Engine {
 
         let probe = DiskProbe {
             store: self.store.as_ref(),
+            receipts: self.receipts.as_ref(),
             now,
         };
         let plan = plan_gc(
@@ -206,12 +206,13 @@ impl Engine {
 /// The filesystem facts `plan_gc` needs.
 struct DiskProbe<'a> {
     store: &'a dyn cairn_core::Store,
+    receipts: &'a dyn Receipts,
     now: SystemTime,
 }
 
 impl FsProbe for DiskProbe<'_> {
     fn project_alive(&self, p: &ProjectRecord) -> bool {
-        env_is_live(p)
+        env_is_live(self.receipts, p)
     }
 
     /// Time since the entry was committed. Unknown means "brand new": never removable.
@@ -239,11 +240,11 @@ impl FsProbe for DiskProbe<'_> {
 /// 3. A receipt that cannot be read (corrupt, or written by a newer cairn) -> **live**. "I can't
 ///    tell" must never be the reason packages are reclaimed from under a working environment.
 /// 4. A receipt with no id, or the same id -> **live**.
-fn env_is_live(p: &ProjectRecord) -> bool {
-    if !Receipt::path(&p.env).is_file() {
+fn env_is_live(receipts: &dyn Receipts, p: &ProjectRecord) -> bool {
+    if !receipts.path(&p.env).is_file() {
         return false;
     }
-    match Receipt::load(&p.env) {
+    match receipts.load(&p.env) {
         Ok(receipt) => receipt.project_id.as_ref().is_none_or(|id| *id == p.id),
         Err(_) => true,
     }

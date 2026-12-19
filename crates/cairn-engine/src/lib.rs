@@ -17,14 +17,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use cairn_core::{
     plan, AuditLog, Decider, EcoError, Ecosystem, EnvOpts, EnvRoot, FetchError, LinkError, LinkMode, Linker,
-    ManifestRef, ProjectId, ProjectOpts, ProjectRecord, Registry, RegistryError, ResolveError, ResolveHints, Step,
-    Store, StoreError, StoreKey,
+    ManifestRef, ProjectId, ProjectOpts, ProjectRecord, Receipts, Registry, RegistryError, ResolveError, ResolveHints,
+    Step, Store, StoreError, StoreKey,
 };
-use cairn_link::receipt::Receipt;
-use cairn_link::FsLinker;
-use cairn_python::PythonEcosystem;
-use cairn_registry::SqliteRegistry;
-use cairn_store::FsStore;
 
 mod adopt;
 pub use adopt::{AdoptEntry, AdoptOptions, AdoptOutcome};
@@ -37,33 +32,6 @@ mod import;
 pub use gc::{EntryInfo, GcOptions, GcReport, RemovedEntry};
 
 // ───────────── configuration ─────────────
-
-/// Where cairn keeps its data: `$CAIRN_HOME`, else `$XDG_DATA_HOME/cairn`, else `~/.local/share/cairn`.
-/// This is *data*, not cache: deleting it breaks every project that links into it.
-#[derive(Clone, Debug)]
-pub struct Paths {
-    pub home: PathBuf,
-}
-
-impl Paths {
-    pub fn from_env() -> Result<Self, EngineError> {
-        let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let home = var("CAIRN_HOME")
-            .or_else(|| var("XDG_DATA_HOME").map(|p| p.join("cairn")))
-            .or_else(|| var("HOME").map(|p| p.join(".local/share/cairn")))
-            .ok_or_else(|| EngineError::Io("cannot locate a data directory: set CAIRN_HOME".into()))?;
-        Ok(Self { home })
-    }
-    pub fn store_dir(&self) -> PathBuf {
-        self.home.join("store")
-    }
-    pub fn registry_path(&self) -> PathBuf {
-        self.home.join("registry.db")
-    }
-    pub fn audit_path(&self) -> PathBuf {
-        self.home.join("audit.log")
-    }
-}
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -250,6 +218,7 @@ pub struct Engine {
     ecosystems: Vec<Box<dyn Ecosystem>>,
     store: Box<dyn Store>,
     linker: Box<dyn Linker>,
+    receipts: Box<dyn Receipts>,
     registry: Box<dyn Registry>,
     decider: Box<dyn Decider>,
     audit: Box<dyn AuditLog>,
@@ -260,29 +229,18 @@ impl Engine {
         ecosystems: Vec<Box<dyn Ecosystem>>,
         store: Box<dyn Store>,
         linker: Box<dyn Linker>,
+        receipts: Box<dyn Receipts>,
         registry: Box<dyn Registry>,
     ) -> Self {
         Self {
             ecosystems,
             store,
             linker,
+            receipts,
             registry,
             decider: Box::new(AbortDecider),
             audit: Box::new(NoAudit),
         }
-    }
-
-    /// The real thing: filesystem store, hardlink-first linker, SQLite registry, Python via uv.
-    pub fn open_default(paths: &Paths) -> Result<Self, EngineError> {
-        fs::create_dir_all(&paths.home)
-            .map_err(|e| EngineError::Io(format!("create {}: {e}", paths.home.display())))?;
-        Ok(Self::new(
-            vec![Box::new(PythonEcosystem::default())],
-            Box::new(FsStore::open(paths.store_dir())?),
-            Box::new(FsLinker::default()),
-            Box::new(SqliteRegistry::open(paths.registry_path())?),
-        )
-        .with_audit(Box::new(FileAuditLog::new(paths.audit_path()))))
     }
 
     pub fn registry(&self) -> &dyn Registry {
@@ -311,7 +269,7 @@ impl Engine {
     ) -> Result<Report, EngineError> {
         let dir = abs(dir)?;
         let eco = self.ecosystem_for(&dir, opts.lang.as_deref())?;
-        refuse_foreign_env(eco, &EnvRoot(dir.join(eco.env_dir())))?; // before a manifest is created for nothing
+        refuse_foreign_env(self.receipts.as_ref(), eco, &EnvRoot(dir.join(eco.env_dir())))?; // before a manifest is created for nothing
         let popts = ProjectOpts {
             interpreter: opts.python.clone(),
             offline: opts.offline,
@@ -378,7 +336,7 @@ impl Engine {
         let dir = abs(dir)?;
         let eco = self.ecosystem_for(&dir, None)?;
         let env = EnvRoot(dir.join(eco.env_dir()));
-        let receipt = Receipt::load(&env)?;
+        let receipt = self.receipts.load(&env)?;
         if receipt.project_id.is_none() {
             return Err(EngineError::Io(format!(
                 "no cairn environment in {}; run `cairn init` first",
@@ -396,7 +354,7 @@ impl Engine {
     ) -> Result<(PathBuf, &dyn Ecosystem, ManifestRef, ProjectOpts), EngineError> {
         let dir = abs(dir)?;
         let eco = self.ecosystem_for(&dir, opts.lang.as_deref())?;
-        refuse_foreign_env(eco, &EnvRoot(dir.join(eco.env_dir())))?;
+        refuse_foreign_env(self.receipts.as_ref(), eco, &EnvRoot(dir.join(eco.env_dir())))?;
         let manifest = eco.detect(&dir).ok_or_else(|| EngineError::NoManifest(dir.clone()))?;
         let popts = ProjectOpts {
             interpreter: opts.python.clone(),
@@ -449,19 +407,19 @@ impl Engine {
             rep.event(Event::CreatedEnv(&env.0));
             env_created = true;
         }
-        refuse_foreign_env(eco, &env)?;
+        refuse_foreign_env(self.receipts.as_ref(), eco, &env)?;
 
         // 2. One cairn per project at a time.
         let _project_lock = lock_project(&env)?;
 
         // 3. Identity: the id lives in the receipt, so it follows the project if the folder moves.
-        let mut receipt = Receipt::load(&env)?;
+        let mut receipt = self.receipts.load(&env)?;
         let id = receipt
             .project_id
             .clone()
             .unwrap_or_else(|| ProjectId(uuid::Uuid::new_v4().to_string()));
         receipt.project_id = Some(id.clone());
-        receipt.save(&env)?;
+        self.receipts.save(&env, &receipt)?;
 
         // 4. Resolve.
         rep.event(Event::Resolving);
@@ -487,7 +445,7 @@ impl Engine {
         let shared = self.store.lock_shared()?;
 
         // Heal first: an entry whose files vanished would otherwise look "installed" and never be planned again.
-        for key in receipt.broken(&env) {
+        for key in self.receipts.broken(&env, &receipt) {
             if let Some(outcome) = receipt.take(&key) {
                 let _ = self.linker.remove(&env, &outcome); // what is left of it; missing files are fine
             }
@@ -520,7 +478,7 @@ impl Engine {
                         if let Some(outcome) = receipt.take(key) {
                             self.linker.remove(&env, &outcome)?;
                         }
-                        receipt.save(&env)?;
+                        self.receipts.save(&env, &receipt)?;
                         report.unlinked += 1;
                     }
                     Step::Fetch(pkg) => {
@@ -564,7 +522,7 @@ impl Engine {
                             report.modes.push(outcome.mode);
                         }
                         receipt.record(key.clone(), outcome);
-                        receipt.save(&env)?; // progress survives a crash
+                        self.receipts.save(&env, &receipt)?; // progress survives a crash
                         report.linked += 1;
                     }
                 }
@@ -601,8 +559,8 @@ impl Engine {
 }
 
 /// A venv with packages in it that cairn did not put there: refuse before touching anything.
-fn refuse_foreign_env(eco: &dyn Ecosystem, env: &EnvRoot) -> Result<(), EngineError> {
-    if eco.is_environment(&env.0) && !Receipt::path(env).is_file() {
+fn refuse_foreign_env(receipts: &dyn Receipts, eco: &dyn Ecosystem, env: &EnvRoot) -> Result<(), EngineError> {
+    if eco.is_environment(&env.0) && !receipts.path(env).is_file() {
         let packages = eco.foreign_packages(&env.0);
         if packages > 0 {
             return Err(EngineError::ForeignEnvironment {

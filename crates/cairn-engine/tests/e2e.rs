@@ -15,14 +15,31 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cairn_core::ResolveError;
-use cairn_engine::{AutoDecider, Engine, EngineError, Options, Paths, Silent};
+use cairn_engine::{AutoDecider, Engine, EngineError, FileAuditLog, Options, Silent};
+use cairn_link::{receipt::JsonReceipts, FsLinker};
+use cairn_python::PythonEcosystem;
+use cairn_registry::SqliteRegistry;
 use cairn_store::force_remove_all;
+use cairn_store::FsStore;
 
 static N: AtomicU64 = AtomicU64::new(0);
 
 struct Rig {
     root: PathBuf,
     engine: Engine,
+}
+
+/// The same wiring the `cairn` binary does (`cairn-cli/src/wiring.rs`), against a throwaway home.
+fn open(home: &Path) -> Engine {
+    fs::create_dir_all(home).unwrap();
+    Engine::new(
+        vec![Box::new(PythonEcosystem::default())],
+        Box::new(FsStore::open(home.join("store")).unwrap()),
+        Box::new(FsLinker::default()),
+        Box::new(JsonReceipts),
+        Box::new(SqliteRegistry::open(home.join("registry.db")).unwrap()),
+    )
+    .with_audit(Box::new(FileAuditLog::new(home.join("audit.log"))))
 }
 
 impl Rig {
@@ -33,20 +50,13 @@ impl Rig {
             N.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(root.join("projects")).unwrap();
-        let engine = Engine::open_default(&Paths {
-            home: root.join("home"),
-        })
-        .unwrap();
+        let engine = open(&root.join("home"));
         Self { root, engine }
     }
     /// Same, but a conflict with a proposal is fixed without asking.
     fn auto() -> Self {
         let mut rig = Self::new();
-        rig.engine = Engine::open_default(&Paths {
-            home: rig.root.join("home"),
-        })
-        .unwrap()
-        .with_decider(Box::new(AutoDecider));
+        rig.engine = open(&rig.root.join("home")).with_decider(Box::new(AutoDecider));
         rig
     }
     fn project(&self, name: &str) -> PathBuf {

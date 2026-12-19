@@ -29,14 +29,15 @@ flowchart TD
     LINK --> FS
     REG --> DB
     PY --> UV
-    ENG -. "wires them today (see D2)" .-> STORE
-    ENG -.-> LINK
-    ENG -.-> REG
-    ENG -.-> PY
+    CLI -. "wires them (wiring.rs)" .-> STORE
+    CLI -.-> LINK
+    CLI -.-> REG
+    CLI -.-> PY
 ```
 
-Arrows mean "depends on". The dotted arrows are the one place the layering is not clean: `cairn-engine` constructs
-the concrete adapters itself (`Engine::open_default`) and reads the concrete `Receipt` type from `cairn-link`.
+Arrows mean "depends on". The dotted arrows are the composition root: only `cairn-cli` (`wiring.rs`) knows which
+concrete adapters make up the real cairn. `cairn-engine` depends on `cairn-core` alone; its tests use the adapters
+as dev-dependencies.
 
 ### One `init` / `serve` run
 
@@ -83,7 +84,7 @@ Ordered by value. D1 to D3 have full ADRs in section 5.
 | # | Change | Why | Cost |
 |---|---|---|---|
 | D1 | Move language knowledge from the engine into `Ecosystem` | **Done (ADR-1).** The engine is no longer Python-aware in code; five error-message sentences remain | Medium |
-| D2 | Take the composition root and the `Receipt` type out of the engine | Engine depends on every adapter and on `cairn-link` | Small to medium |
+| D2 | Take the composition root and the `Receipt` type out of the engine | **Done (ADR-2).** The engine depends on `cairn-core` only | Small to medium |
 | D3 | Record per-file hashes in the store | No integrity check exists; a hardlink shared by every project is one bad write from corrupting all of them | Medium |
 | D4 | Store each project's link mode in the registry | `gc` can break a moved symlink-mode project (documented limit) | Small |
 | D5 | Split `Engine::sync` (157 lines, ten jobs) into named steps | Hardest function to change safely; every feature touched it | Small |
@@ -106,7 +107,7 @@ Ordered by value. D1 to D3 have full ADRs in section 5.
 | `import.rs` (whole file, 246 lines) | requirements.txt parsing |
 | `adopt.rs:274` | reading the Python version from `pyvenv.cfg` |
 
-### Evidence for D2
+### Evidence for D2 (as found; fixed by ADR-2)
 
 `cairn-engine/Cargo.toml` depends on `cairn-store`, `cairn-link`, `cairn-registry` and `cairn-python`.
 `Engine::open_default` (`lib.rs:279`) builds them. `gc.rs`, `doctor.rs`, `adopt.rs` and `lib.rs` use
@@ -193,7 +194,7 @@ Three deliberate deviations from the sketch above:
 
 ### ADR-2: The engine is wired from outside
 
-**Status:** Proposed  **Date:** 2026-12-19  **Deciders:** project owner
+**Status:** Accepted, implemented  **Date:** 2026-12-19  **Deciders:** project owner
 
 **Context.** `cairn-engine` constructs every concrete adapter and uses `cairn_link::receipt::Receipt` directly, so
 it compiles against all of them and a second ecosystem would add another dependency to it.
@@ -219,6 +220,16 @@ fallback if that gets awkward.
 2. [ ] Introduce the receipt trait in core; make `Engine` hold a `Box<dyn ...>` or generic.
 3. [ ] Drop `cairn-store`, `cairn-link`, `cairn-registry`, `cairn-python` from the engine's `[dependencies]`.
 
+**Outcome (what was actually built).** All three items done. Differences from the sketch:
+- *The port is `Receipts`, not `EnvRecord`.* `Receipt` itself became a plain value type in core (`record`, `take`,
+  `installed`, `entries`). The trait does the work that touches the disk: `path`, `load`, `save`, `dangling`,
+  `broken`. `cairn-link` supplies `JsonReceipts`. `Engine::new` takes it as a fifth argument, so there is no
+  hidden default.
+- *Option B, not C.* No new crate. `tests/e2e.rs` carries an eight-line `open()` that repeats the CLI's wiring;
+  the CLI has its own tests for `Paths` and `open_default`. The two copies can drift, which is the price of not
+  adding a crate.
+- *`adopt` no longer uses `cairn_store::force_remove_all`* to delete the old backup; plain `remove_dir_all`
+  is enough because the backup is a legacy venv, not a store entry with read-only directories.
 ### ADR-3: Record per-file hashes when an entry enters the store
 
 **Status:** Proposed  **Date:** 2026-12-19  **Deciders:** project owner

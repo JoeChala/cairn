@@ -10,14 +10,14 @@ use std::time::Duration;
 
 use cairn_core::{
     EcoError, Ecosystem, EcosystemId, EnvLayout, EnvOpts, EnvRoot, FetchError, Fetcher, LinkMode, LockSet,
-    LockedPackage, ManifestEditor, ManifestRef, Materialization, PackageName, ProjectOpts, Requirements, ResolveError,
-    ResolveHints, Resolver, StoreKey, StoredArtifact, Variant,
+    LockedPackage, ManifestEditor, ManifestRef, Materialization, PackageName, ProjectOpts, Receipts, Requirements,
+    ResolveError, ResolveHints, Resolver, StoreKey, StoredArtifact, Variant,
 };
 use cairn_engine::{
     AbortDecider, AdoptOptions, AdoptOutcome, AutoDecider, Engine, EngineError, Event, FileAuditLog, FindingKind,
     GcOptions, Options, Reporter, Silent,
 };
-use cairn_link::receipt::Receipt;
+use cairn_link::receipt::JsonReceipts;
 use cairn_link::FsLinker;
 use cairn_python::VenvLayout;
 use cairn_registry::SqliteRegistry;
@@ -296,6 +296,7 @@ impl Rig {
             vec![Box::new(Fake::new(&w))],
             Box::new(FsStore::open(root.join("home/store")).unwrap()),
             Box::new(FsLinker::default()),
+            Box::new(JsonReceipts),
             Box::new(SqliteRegistry::open(root.join("home/registry.db")).unwrap()),
         );
         let engine = tune(engine);
@@ -900,8 +901,11 @@ fn an_env_whose_receipt_names_another_project_makes_this_record_stale() {
     let rig = Rig::new();
     let (a, _b) = two_projects(&rig);
     let env = EnvRoot(a.join(".venv"));
-    Receipt::new(Some(cairn_core::ProjectId("someone-else".into())))
-        .save(&env)
+    JsonReceipts
+        .save(
+            &env,
+            &cairn_core::Receipt::new(Some(cairn_core::ProjectId("someone-else".into()))),
+        )
         .unwrap();
     assert_eq!(rig.engine.gc(&impatient()).unwrap().dead_projects.len(), 1);
 }
@@ -1240,7 +1244,7 @@ fn adopt_replaces_the_old_venv_with_a_cairn_one_and_keeps_the_old_as_a_backup() 
     assert_eq!(backup.as_deref(), Some(dir.join(BACKUP_DIR).as_path()));
 
     assert!(
-        Receipt::path(&EnvRoot(dir.join(".venv"))).is_file(),
+        JsonReceipts.path(&EnvRoot(dir.join(".venv"))).is_file(),
         "the new venv is cairn's"
     );
     assert_eq!(marker(&dir), None, "the old files are not in the new venv");
@@ -1284,7 +1288,7 @@ fn a_dry_run_reports_what_would_happen_and_changes_nothing() {
     );
     assert_eq!(marker(&dir).as_deref(), Some("old"));
     assert!(!dir.join(BACKUP_DIR).exists());
-    assert!(!Receipt::path(&EnvRoot(dir.join(".venv"))).exists());
+    assert!(!JsonReceipts.path(&EnvRoot(dir.join(".venv"))).exists());
     assert!(rig.engine.registry().projects().unwrap().is_empty());
 }
 
@@ -1306,7 +1310,7 @@ fn a_failed_adoption_puts_the_old_venv_back_exactly_as_it_was() {
         "the project still has its original environment"
     );
     assert!(!dir.join(BACKUP_DIR).exists());
-    assert!(!Receipt::path(&EnvRoot(dir.join(".venv"))).exists());
+    assert!(!JsonReceipts.path(&EnvRoot(dir.join(".venv"))).exists());
 
     // and the failure is not sticky: fix the cause and adopt again
     *rig.w.fail_fetch_for.lock().unwrap() = None;
@@ -1392,7 +1396,7 @@ fn an_existing_backup_or_a_non_venv_dot_venv_is_skipped_untouched_and_the_rest_s
         fs::read_to_string(not_a_venv.join(".venv/precious.txt")).unwrap(),
         "keep"
     );
-    assert!(Receipt::path(&EnvRoot(good.join(".venv"))).is_file());
+    assert!(JsonReceipts.path(&EnvRoot(good.join(".venv"))).is_file());
 }
 
 #[test]
@@ -1504,7 +1508,7 @@ fn a_venv_with_someone_elses_packages_is_refused_before_anything_is_linked() {
         assert!(err.to_string().contains("cairn adopt"), "{err}");
     }
     assert!(
-        !Receipt::path(&EnvRoot(dir.join(".venv"))).exists(),
+        !JsonReceipts.path(&EnvRoot(dir.join(".venv"))).exists(),
         "no receipt was written"
     );
     assert!(

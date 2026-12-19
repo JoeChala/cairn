@@ -97,6 +97,10 @@ version = "0.0.1"
 dependencies = [
  "cairn-core",
  "cairn-engine",
+ "cairn-link",
+ "cairn-python",
+ "cairn-registry",
+ "cairn-store",
  "clap",
 ]
 

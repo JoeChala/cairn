@@ -7,7 +7,8 @@ use cairn_core::{
     EcosystemId, EnvRoot, FileAction, LinkMode, Linker, Materialization, PackageName, ProjectId, Store, StoreKey,
     StoredArtifact, Variant,
 };
-use cairn_link::receipt::Receipt;
+use cairn_core::{Receipt, Receipts};
+use cairn_link::receipt::JsonReceipts;
 use cairn_link::FsLinker;
 use cairn_store::{force_remove_all, FsStore};
 
@@ -460,19 +461,19 @@ fn receipt_roundtrips_and_reports_installed_keys() {
         .unwrap();
 
     assert_eq!(
-        Receipt::load(&env).unwrap(),
+        JsonReceipts.load(&env).unwrap(),
         Receipt::default(),
         "missing receipt = fresh env"
     );
     let mut r = Receipt::new(Some(ProjectId("proj-1".into())));
     r.record(art.key.clone(), out.clone());
-    r.save(&env).unwrap();
+    JsonReceipts.save(&env, &r).unwrap();
 
-    let loaded = Receipt::load(&env).unwrap();
+    let loaded = JsonReceipts.load(&env).unwrap();
     assert_eq!(loaded, r);
     assert_eq!(loaded.project_id, Some(ProjectId("proj-1".into())));
     assert!(loaded.installed().contains(&art.key));
-    assert!(loaded.dangling(&env).is_empty());
+    assert!(JsonReceipts.dangling(&env, &loaded).is_empty());
 }
 
 #[test]
@@ -493,11 +494,11 @@ fn receipt_detects_missing_files_and_dangling_symlinks() {
         .unwrap();
     let mut r = Receipt::new(None);
     r.record(art.key.clone(), out);
-    assert!(r.dangling(&env).is_empty());
+    assert!(JsonReceipts.dangling(&env, &r).is_empty());
 
     fs::remove_file(env.0.join(SP).join("a.py")).unwrap(); // venv file deleted
     force_remove_all(&art.root).unwrap(); // store entry gone: b.py is now a dangling symlink
-    let bad = r.dangling(&env);
+    let bad = JsonReceipts.dangling(&env, &r);
     assert_eq!(
         bad,
         vec![PathBuf::from(format!("{SP}/a.py")), PathBuf::from(format!("{SP}/b.py"))]
@@ -509,10 +510,15 @@ fn receipt_rejects_corrupt_and_future_versions_and_take_enables_removal() {
     let t = TempDir::new();
     let env = new_env(&t);
     fs::create_dir_all(env.0.join(".cairn")).unwrap();
-    fs::write(Receipt::path(&env), "{ not json").unwrap();
-    assert!(Receipt::load(&env).is_err());
-    fs::write(Receipt::path(&env), r#"{"version":99,"project_id":null,"entries":[]}"#).unwrap();
-    assert!(Receipt::load(&env)
+    fs::write(JsonReceipts.path(&env), "{ not json").unwrap();
+    assert!(JsonReceipts.load(&env).is_err());
+    fs::write(
+        JsonReceipts.path(&env),
+        r#"{"version":99,"project_id":null,"entries":[]}"#,
+    )
+    .unwrap();
+    assert!(JsonReceipts
+        .load(&env)
         .unwrap_err()
         .0
         .contains("unsupported receipt version"));

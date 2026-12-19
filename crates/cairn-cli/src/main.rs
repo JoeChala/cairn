@@ -15,10 +15,12 @@ use std::time::{Duration, Instant};
 
 use cairn_core::{Conflict, Decider, Decision, LinkMode, Proposal};
 use cairn_engine::{
-    change_spec, AdoptEntry, AdoptOptions, AdoptOutcome, AutoDecider, DoctorReport, Engine, EntryInfo, Event,
-    FindingKind, GcOptions, GcReport, Options, Paths, Report, Reporter,
+    change_spec, AdoptEntry, AdoptOptions, AdoptOutcome, AutoDecider, DoctorReport, EntryInfo, Event, FindingKind,
+    GcOptions, GcReport, Options, Report, Reporter,
 };
 use clap::{Parser, Subcommand, ValueEnum};
+
+mod wiring;
 
 #[derive(Parser)]
 #[command(name = "cairn", version, about = "A shared-store dependency manager")]
@@ -350,7 +352,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         return run_command(&dir, command); // needs no store or registry
     }
     let printer = Printer::new();
-    let engine = Engine::open_default(&Paths::from_env()?)?;
+    let engine = wiring::open_default(&wiring::Paths::from_env()?)?;
     let engine = if cli.auto {
         engine.with_decider(Box::new(AutoDecider))
     } else {
