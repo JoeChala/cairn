@@ -56,15 +56,20 @@ impl Interpreter {
     }
 }
 
+/// The Python version a venv was made with (`3.12.3`), from its `pyvenv.cfg`.
+pub(crate) fn environment_version(env: &Path) -> Option<String> {
+    let cfg = fs::read_to_string(env.join("pyvenv.cfg")).ok()?;
+    cfg.lines().find_map(|l| {
+        let (k, v) = l.split_once('=')?;
+        matches!(k.trim(), "version_info" | "version").then(|| v.trim().to_string())
+    })
+}
+
 fn of_environment_impl(env: &Path) -> Option<String> {
     if let Ok(p) = fs::canonicalize(env.join("bin/python")) {
         return Some(p.to_string_lossy().into_owned());
     }
-    let cfg = fs::read_to_string(env.join("pyvenv.cfg")).ok()?;
-    let version = cfg.lines().find_map(|l| {
-        let (k, v) = l.split_once('=')?;
-        matches!(k.trim(), "version_info" | "version").then(|| v.trim().to_string())
-    })?;
+    let version = environment_version(env)?;
     let mut parts = version.split('.');
     Some(format!("{}.{}", parts.next()?, parts.next()?))
 }

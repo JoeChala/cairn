@@ -89,7 +89,7 @@ Ordered by value. D1 to D3 have full ADRs in section 5.
 | D4 | Store each project's link mode in the registry | `gc` can break a moved symlink-mode project (documented limit) | Small |
 | D5 | Split `Engine::sync` (157 lines, ten jobs) into named steps | Hardest function to change safely; every feature touched it | Small |
 | D6 | Check the `uv` version at startup | Resolver relies on uv's `pylock.toml` output and error text; an unsupported uv fails confusingly | Small |
-| D7 | Split `cairn-cli/src/main.rs` (918 lines) and `engine/tests/engine.rs` (2,068 lines) by feature | One file holds printer, deciders, formatting and every command | Small |
+| D7 | Split `cairn-cli/src/main.rs` (about 1,500 lines) and `engine/tests/engine.rs` (about 2,000 lines) by feature | One file holds printer, deciders, formatting and every command | Small |
 | D8 | Remove two stale crate dependencies | `cairn-python` lists `cairn-link` but never uses it; `cairn-link` needs `cairn-store` only in tests | Trivial |
 | D9 | Design parallel fetch before building it | **Done.** `SharedLock` is `Sync`, `Reporter` is `Sync`, the spinner shows only for a lone download | Medium |
 

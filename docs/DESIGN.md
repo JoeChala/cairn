@@ -186,7 +186,11 @@ an export line looks. Only `env_dir`, `is_environment` and `manifest_name` are r
   but the venv itself is not relocatable: its `pyvenv.cfg` and generated script shebangs hold absolute paths.
 - Pure-Python packages are shared across interpreter versions; binary ones are per interpreter tag.
 - Packages from VCS, local directories or direct archives are rejected with a clear error.
-- Fetching is sequential: one `uv` call per missing package.
+- Downloads run up to four at a time (one `uv` call per missing package); linking is sequential.
+- The project's own package (a manifest with `[build-system]`) is not installed, only its dependencies, so
+  `import mylib` fails where `uv sync` would work. `cairn init` prints the `uv pip install -e . --no-deps` line to run.
+- `--python` only applies when the venv is created. On an existing venv of another version cairn says so and
+  keeps the venv; delete `.venv` to change it.
 - Conflict proposals are parsed from uv's prose, so a change in uv's wording degrades to "no proposal"
   (the plain error), never to a wrong edit. Conflicts raised while *adding* packages in `serve` are
   reported but not proposed on, because the new spec is not in the manifest yet.
@@ -200,5 +204,4 @@ an export line looks. Only `env_dir`, `is_environment` and `manifest_name` are r
 ## Next
 1. Cargo support (the `Ecosystem` trait is the seam; nothing in the engine is Python-specific except the
    lock-file name used when restoring a manifest).
-2. Parallel fetching.
-3. More conflict shapes (transitive-vs-transitive, `requires-python`).
+2. More conflict shapes (transitive-vs-transitive, `requires-python`).

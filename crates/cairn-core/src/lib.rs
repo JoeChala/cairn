@@ -168,6 +168,11 @@ pub trait Ecosystem: Send + Sync {
     fn accepts(&self, _project_dir: &Path, _env: &Path, _key: &StoreKey, _offline: bool) -> Accepts {
         Accepts::Unknown("this language cannot tell".into())
     }
+    /// Things worth telling the user after an install that the install itself cannot fix (for Python: the
+    /// project's own package is not installed, `--python` did not change an existing venv).
+    fn notes(&self, _project_dir: &Path, _env: &Path, _requested_interpreter: Option<&str>) -> Vec<String> {
+        Vec::new()
+    }
     /// One line of an exported list of what is installed.
     fn export_line(&self, key: &StoreKey) -> String {
         format!("{} {}", key.name.as_str(), key.version)

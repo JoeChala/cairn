@@ -146,6 +146,8 @@ pub struct Report {
     pub unlinked: usize,
     /// Link modes actually used (differs from the request after a fallback).
     pub modes: Vec<LinkMode>,
+    /// See `Ecosystem::notes`.
+    pub notes: Vec<String>,
 }
 
 // ───────────── errors ─────────────
@@ -495,6 +497,7 @@ impl Engine {
             linked: 0,
             unlinked: 0,
             modes: Vec::new(),
+            notes: eco.notes(dir, &env.0, opts.python.as_deref()),
         };
 
         // Downloads run side by side; the walk below then consumes them in plan order, so a failed download still

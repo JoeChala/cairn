@@ -383,6 +383,9 @@ fn summary(r: &Report, requested: LinkMode) -> String {
             r.modes.iter().map(|m| mode_name(*m)).collect::<Vec<_>>().join("/")
         ));
     }
+    for n in &r.notes {
+        s.push_str(&format!("\nnote: {n}"));
+    }
     s
 }
 
@@ -591,6 +594,9 @@ fn sweep_command(
     } else {
         roots.to_vec()
     };
+    if let Some(bad) = roots.iter().find(|r| !r.is_dir()) {
+        return Err(format!("{} is not a directory", bad.display()).into());
+    }
     let (now, min_age) = (SystemTime::now(), days(older_than_days));
     let (stale, kept): (Vec<_>, Vec<_>) = cairn_sweep::find(&roots)?
         .into_iter()
@@ -1122,7 +1128,9 @@ fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
+            // uv's own messages already start with "error: "
+            let msg = e.to_string();
+            eprintln!("error: {}", msg.strip_prefix("error: ").unwrap_or(&msg));
             ExitCode::FAILURE
         }
     }

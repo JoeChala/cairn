@@ -154,6 +154,29 @@ impl Ecosystem for PythonEcosystem {
         self.resolver.accepts(project_dir, env, key, offline)
     }
 
+    fn notes(&self, project_dir: &Path, env: &Path, requested: Option<&str>) -> Vec<String> {
+        let mut out = Vec::new();
+        let manifest = fs::read_to_string(project_dir.join(MANIFEST)).unwrap_or_default();
+        if toml::from_str::<toml::Value>(&manifest).is_ok_and(|d| d.get("build-system").is_some()) {
+            out.push(
+                "this project's own package is not installed (cairn installs dependencies only); \
+                 to import it, run `uv pip install -e . --no-deps --python .venv/bin/python`"
+                    .to_string(),
+            );
+        }
+        // A bare version like "3.12" can be compared; paths and names like "pypy3.10" are left to uv.
+        if let Some(req) = requested.filter(|r| r.chars().all(|c| c.is_ascii_digit() || c == '.')) {
+            if let Some(have) =
+                interpreter::environment_version(env).filter(|h| h != req && !h.starts_with(&format!("{req}.")))
+            {
+                out.push(format!(
+                    "the existing environment runs Python {have}, not {req}; delete .venv and run again to change it"
+                ));
+            }
+        }
+        out
+    }
+
     fn read_requirements(&self, m: &ManifestRef) -> Result<Requirements, EcoError> {
         let text = fs::read_to_string(&m.path).map_err(|e| EcoError(format!("read {}: {e}", m.path.display())))?;
         let doc: toml::Value =
@@ -222,6 +245,35 @@ fn parse_requirement(s: &str) -> Requirement {
 mod tests {
     use super::*;
     use cairn_core::{LockedPackage, StoreKey, Variant};
+
+    #[test]
+    fn notes_flag_an_uninstalled_own_package_and_an_ignored_python_request() {
+        let d = std::env::temp_dir().join(format!("cairn-notes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join(".venv")).unwrap();
+        fs::write(d.join(".venv/pyvenv.cfg"), "version_info = 3.13.1.final.0\n").unwrap();
+        let eco = PythonEcosystem::default();
+        let notes = |req| eco.notes(&d, &d.join(".venv"), req);
+
+        fs::write(d.join(MANIFEST), "[project]\nname = \"p\"\n").unwrap();
+        assert!(notes(None).is_empty());
+        assert!(notes(Some("3.13")).is_empty());
+        assert!(notes(Some("pypy3.10")).is_empty(), "names are left to uv");
+        let n = notes(Some("3.12"));
+        assert!(
+            n.len() == 1 && n[0].contains("3.13.1") && n[0].contains("3.12"),
+            "{n:?}"
+        );
+
+        fs::write(
+            d.join(MANIFEST),
+            "[project]\nname = \"p\"\n[build-system]\nrequires = []\n",
+        )
+        .unwrap();
+        let n = notes(None);
+        assert!(n.len() == 1 && n[0].contains("own package"), "{n:?}");
+        let _ = fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn names_are_normalised_per_pep_503() {

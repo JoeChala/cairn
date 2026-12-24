@@ -285,8 +285,8 @@ cargo test -p cairn-engine --test e2e -- --ignored
 
 ## Roadmap
 
-1. Cargo support, behind the same `Ecosystem` trait.
-2. Parallel fetching, dependency groups and extras, editable/VCS dependencies, a custom venv path.
+1. Cargo support, behind the same `Ecosystem` trait (later: `sweep` covers its biggest cost first, see ADR-6 in docs/ARCHITECTURE.md).
+2. Installing the project's own package, dependency groups and extras, editable/VCS dependencies, a custom venv path.
 3. More conflict shapes (transitive against transitive, `requires-python`).
 
 Known limitations are listed in [docs/DESIGN.md](docs/DESIGN.md).
