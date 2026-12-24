@@ -7,13 +7,17 @@
 //! * `*.dist-info/RECORD`      -> `Copy` (each venv gets its own)
 //! * `*.dist-info/REQUESTED`, `direct_url.json` -> dropped (they describe one install, not the package)
 //! * root-level `*.pth`        -> `Copy` (processed at startup; keep them out of the shared store's inodes)
-//! * `bin/`, `.lock` -> dropped; console scripts are regenerated from `entry_points.txt`
-//!   with a shebang that points at *this* venv's interpreter.
+//! * `bin/`: console scripts are regenerated from `entry_points.txt` with a shebang that points at *this*
+//!   venv's interpreter. Every other file there (`ruff`, `rst2html.py`) is kept: a script that starts with a
+//!   Python shebang is written out with this venv's interpreter, anything else is linked as it is.
+//! * `.lock` -> dropped.
 //! * `__pycache__/*.<tag>.pyc` -> `Link`, but only for this venv's interpreter tag (`cpython-313`). A `.pyc`
 //!   records its source's mtime and size, and a hardlink shares both, so Python accepts it as is. Other tags
 //!   would be dead weight and are dropped.
 
+use std::collections::BTreeSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use cairn_core::{EcoError, EnvLayout, EnvOpts, EnvRoot, FileAction, Materialization, StoredArtifact};
@@ -54,6 +58,7 @@ impl EnvLayout for VenvLayout {
         let files = list_files(&art.root)?;
         let mut actions = Vec::new();
         let mut entry_point_texts = Vec::new();
+        let mut bin_files = Vec::new();
 
         for rel in &files {
             let comps: Vec<&str> = rel.iter().map(|c| c.to_str().unwrap_or("")).collect();
@@ -64,7 +69,11 @@ impl EnvLayout for VenvLayout {
                     rel.display()
                 )));
             }
-            if comps[0] == "bin" || rel == Path::new(".lock") {
+            if rel == Path::new(".lock") {
+                continue;
+            }
+            if comps[0] == "bin" {
+                bin_files.push(rel.clone()); // decided below, once the entry-point names are known
                 continue;
             }
             if comps.contains(&"__pycache__") {
@@ -111,14 +120,30 @@ impl EnvLayout for VenvLayout {
             }
         }
 
+        let mut generated = BTreeSet::new();
         for text in entry_point_texts {
             for ep in parse_entry_points(&text) {
+                let to = PathBuf::from("bin").join(&ep.name);
+                generated.insert(to.clone());
                 actions.push(FileAction::Write {
-                    to: PathBuf::from("bin").join(&ep.name),
+                    to,
                     contents: entry_script(&python, &ep).into_bytes(),
                     executable: true,
                 });
             }
+        }
+        for rel in bin_files.into_iter().filter(|r| !generated.contains(r)) {
+            actions.push(match python_script(&art.root.join(&rel))? {
+                Some(rest) => FileAction::Write {
+                    to: rel,
+                    contents: [shebang(&python).as_bytes(), b"\n", &rest].concat(),
+                    executable: true,
+                },
+                None => FileAction::Link {
+                    from: rel.clone(),
+                    to: rel,
+                },
+            });
         }
         Ok(Materialization {
             key: art.key.clone(),
@@ -261,12 +286,11 @@ pub fn parse_entry_points(text: &str) -> Vec<EntryPoint> {
     out
 }
 
-/// The same stub pip writes, with a shebang for this specific venv.
-pub fn entry_script(python: &Path, ep: &EntryPoint) -> String {
-    let first = ep.attr.split('.').next().unwrap_or(&ep.attr);
+/// The first line(s) of a script that runs under `python`. A shebang cannot hold whitespace and the kernel
+/// truncates long ones, so those get pip's `sh` trampoline.
+fn shebang(python: &Path) -> String {
     let py = python.display().to_string();
-    // A shebang cannot hold whitespace and the kernel truncates long ones: use pip's `sh` trampoline.
-    let shebang = if py.len() > 120 || py.contains(char::is_whitespace) {
+    if py.len() > 120 || py.contains(char::is_whitespace) {
         let q: String = py
             .chars()
             .flat_map(|c| {
@@ -280,7 +304,38 @@ pub fn entry_script(python: &Path, ep: &EntryPoint) -> String {
         format!("#!/bin/sh\n'''exec' \"{q}\" \"$0\" \"$@\"\n' '''")
     } else {
         format!("#!{py}")
-    };
+    }
+}
+
+/// For a file in `bin/` that starts with a Python shebang: everything after that first line. `None` for any
+/// other file (a compiled program, a shell script), which is linked as it is. Reads only the start of a binary.
+fn python_script(path: &Path) -> Result<Option<Vec<u8>>, EcoError> {
+    let err = |e: std::io::Error| EcoError(format!("read {}: {e}", path.display()));
+    let mut head = Vec::new();
+    fs::File::open(path)
+        .map_err(err)?
+        .take(512)
+        .read_to_end(&mut head)
+        .map_err(err)?;
+    let line = head.split(|b| *b == b'\n').next().unwrap_or(&[]);
+    let is_python = line.starts_with(b"#!")
+        && String::from_utf8_lossy(line)
+            .split_whitespace()
+            .map(|w| w.rsplit('/').next().unwrap_or(w))
+            .find(|w| *w != "env" && !w.starts_with('-') && !w.starts_with("#!"))
+            .is_some_and(|w| w.starts_with("python"));
+    if !is_python {
+        return Ok(None);
+    }
+    let all = fs::read(path).map_err(err)?;
+    let cut = all.iter().position(|b| *b == b'\n').map_or(all.len(), |i| i + 1);
+    Ok(Some(all[cut..].to_vec()))
+}
+
+/// The same stub pip writes, with a shebang for this specific venv.
+pub fn entry_script(python: &Path, ep: &EntryPoint) -> String {
+    let first = ep.attr.split('.').next().unwrap_or(&ep.attr);
+    let shebang = shebang(python);
     format!(
         "{shebang}\n# -*- coding: utf-8 -*-\nimport re\nimport sys\nfrom {module} import {first}\nif __name__ == \"__main__\":\n    sys.argv[0] = re.sub(r\"(-script\\.pyw|\\.exe)?$\", \"\", sys.argv[0])\n    sys.exit({attr}())\n",
         module = ep.module,
@@ -370,6 +425,59 @@ mod tests {
             (format!("{sp}/pkg/sub/mod.py"), "link"),
         ];
         assert_eq!(got, expect);
+    }
+
+    #[test]
+    fn commands_that_are_not_entry_points_are_kept() {
+        let t = tempfile::tempdir().unwrap();
+        let art = artifact(
+            &t.path().join("art"),
+            &[
+                ("bin/rst2html.py", "#!/tmp/stale/venv/bin/python\n# doc\nprint('hi')\n"),
+                ("bin/viaenv", "#!/usr/bin/env python3\nprint('x')\n"),
+                ("bin/ruff", "\u{7f}ELF compiled program"),
+                ("bin/helper.sh", "#!/bin/sh\necho hi\n"),
+                ("bin/tool", "#!/stale/python\n"),
+                (
+                    "p-1.0.dist-info/entry_points.txt",
+                    "[console_scripts]\ntool = pkg.cli:main\n",
+                ),
+            ],
+        );
+        let env = fake_venv(&t.path().join("venv"));
+        let m = VenvLayout::default().materialize(&env, &art).unwrap();
+        let py = std::path::absolute(env.0.join("bin/python")).unwrap();
+        let written = |name: &str| -> Option<String> {
+            m.actions.iter().find_map(|a| match a {
+                FileAction::Write {
+                    to,
+                    contents,
+                    executable: true,
+                } if to == Path::new(name) => Some(String::from_utf8(contents.clone()).unwrap()),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            written("bin/rst2html.py").unwrap(),
+            format!("#!{}\n# doc\nprint('hi')\n", py.display()),
+            "only the shebang changes"
+        );
+        assert!(written("bin/viaenv")
+            .unwrap()
+            .starts_with(&format!("#!{}\n", py.display())));
+        let by_dest = actions_by_dest(&m);
+        for linked in ["bin/ruff", "bin/helper.sh"] {
+            assert!(
+                by_dest.contains(&(linked.to_string(), "link")),
+                "{linked} is linked as it is: {by_dest:?}"
+            );
+        }
+        assert_eq!(
+            by_dest.iter().filter(|(d, _)| d == "bin/tool").count(),
+            1,
+            "the entry point wins over the stored file of the same name"
+        );
+        assert!(written("bin/tool").unwrap().contains("from pkg.cli import main"));
     }
 
     #[test]

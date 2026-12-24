@@ -14,10 +14,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cairn_core::ResolveError;
+use cairn_core::{Accepts, Ecosystem, ResolveError, StoreKey, Variant};
 use cairn_engine::{AutoDecider, Engine, EngineError, FileAuditLog, Options, Silent};
 use cairn_link::{receipt::JsonReceipts, FsLinker};
-use cairn_python::PythonEcosystem;
+use cairn_python::{PythonEcosystem, Uv, PURE_VARIANT};
 use cairn_registry::SqliteRegistry;
 use cairn_store::force_remove_all;
 use cairn_store::FsStore;
@@ -436,4 +436,74 @@ fn locked_init_installs_from_a_fresh_lock_and_refuses_a_stale_one_without_touchi
     let err = rig.engine.init(&dir, &locked, &Silent).unwrap_err().to_string();
     assert!(err.contains("Unable to find lockfile"), "{err}");
     assert!(!dir.join("uv.lock").exists(), "a missing lock is not created in CI");
+}
+
+#[test]
+#[ignore = "needs uv and network"]
+fn accepts_says_yes_for_a_fitting_version_no_for_a_ruled_out_one_and_unknown_when_uv_is_missing() {
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    rig.serve(&dir, &["six"]).unwrap();
+    let env = dir.join(".venv");
+    let key = |v: &str| StoreKey {
+        eco: cairn_python::ecosystem_id(),
+        name: cairn_python::normalize_name("six"),
+        version: v.into(),
+        variant: Variant(PURE_VARIANT.into()),
+    };
+    let eco = PythonEcosystem::default();
+    let files = |d: &Path| {
+        (
+            fs::read(d.join("pyproject.toml")).unwrap(),
+            fs::read(d.join("uv.lock")).unwrap(),
+        )
+    };
+    let before = files(&dir);
+
+    // `serve` wrote `six>=1.17.0`, so only the release it chose or a newer one fits.
+    assert_eq!(
+        eco.accepts(&dir, &env, &key("1.16.0"), false),
+        Accepts::No,
+        "ruled out by `>=1.17.0`"
+    );
+    assert_eq!(eco.accepts(&dir, &env, &key("1.17.0"), false), Accepts::Yes);
+    assert_eq!(files(&dir), before, "asking changes nothing");
+
+    // Loosen the manifest: an older release now fits, and a version that does not exist still does not.
+    let manifest = dir.join("pyproject.toml");
+    let original = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, original.replace("six>=1.17.0", "six")).unwrap();
+    assert_eq!(eco.accepts(&dir, &env, &key("1.16.0"), false), Accepts::Yes);
+    assert_eq!(eco.accepts(&dir, &env, &key("9.9.9"), false), Accepts::No);
+
+    fs::write(&manifest, original.replace("six>=1.17.0", "six<1.17")).unwrap();
+    assert_eq!(eco.accepts(&dir, &env, &key("1.17.0"), false), Accepts::No);
+    assert_eq!(eco.accepts(&dir, &env, &key("1.16.0"), false), Accepts::Yes);
+
+    let no_uv = PythonEcosystem::with_uv(Uv::new("/nonexistent/uv"));
+    assert!(matches!(no_uv.accepts(&dir, &env, &key("1.16.0"), false), Accepts::Unknown(why) if why.contains("uv")));
+}
+
+#[test]
+#[ignore = "needs uv and network"]
+fn commands_that_are_not_entry_points_are_installed_and_run() {
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    // docutils 0.16 ships rst2html.py as a plain script; ruff ships a compiled program in bin/.
+    rig.serve(&dir, &["docutils==0.16", "ruff"]).unwrap();
+    let bin = dir.join(".venv/bin");
+    let run = |name: &str, arg: &str| {
+        let out = Command::new(bin.join(name)).arg(arg).output().unwrap();
+        assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert!(run("rst2html.py", "--version").contains("0.16"));
+    assert!(run("ruff", "--version").starts_with("ruff "));
+    let first_line = fs::read_to_string(bin.join("rst2html.py")).unwrap();
+    let first_line = first_line.lines().next().unwrap();
+    assert_eq!(
+        first_line,
+        format!("#!{}", bin.join("python").display()),
+        "this venv's python, not the fetch-time one"
+    );
 }

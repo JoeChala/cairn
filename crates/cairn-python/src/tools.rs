@@ -190,10 +190,9 @@ impl Fetcher for UvFetcher {
             ))
         })?;
 
-        // Drop what only made sense for the throwaway target: uv's lock file, and `bin/`
-        // (its scripts carry the wrong shebang; we regenerate them per venv).
+        // Drop uv's lock file. `bin/` stays: it holds commands that are not entry points (`ruff`, `rst2html.py`),
+        // and `materialize` gives each venv its own copy with the right shebang.
         let _ = fs::remove_file(staging.join(".lock"));
-        let _ = fs::remove_dir_all(staging.join("bin"));
         let empty = fs::read_dir(&staging).map(|mut d| d.next().is_none()).unwrap_or(true);
         if empty {
             return Err(FetchError(format!(

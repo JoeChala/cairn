@@ -48,6 +48,11 @@ cairn aims to fix that:
   references automatically), falling back to symlinks and then copies when the store and the
   project are on different filesystems. Paths are validated so a package cannot write outside
   its environment, and a failed install is rolled back.
+- **Commands in `bin/`.** Console scripts are regenerated for each venv. Other files a package puts in `bin/`
+  (a compiled `ruff`, a script such as docutils' `rst2html.py`) are kept: a script with a Python shebang is written
+  out with that venv's interpreter, anything else is linked as it is. Store entries made before this was fixed
+  have no `bin/`; to get those commands, remove the entry (`cairn gc` skips entries still in use, so unlink the
+  package from every project first, or delete it from the store by hand) and install again.
 - **GC.** An entry is removed only if the registry shows no live project using it, no venv
   still hardlinks it, and it is older than a grace period.
 
