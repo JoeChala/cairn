@@ -44,8 +44,12 @@ impl Resolver for UvResolver {
         let dir = project_dir(&req.manifest).map_err(ResolveError::Tool)?;
         let offline = hints.offline;
 
-        // 1. Resolve and write uv.lock (a no-op when the lock is already fresh).
+        // 1. Resolve and write uv.lock (a no-op when the lock is already fresh), or with `locked`, check it.
+        // Locked (CI) mode only checks: a missing or stale uv.lock is an error, never rewritten.
         let mut lock_args = vec![os("lock"), os("--python"), interp.path.clone().into_os_string()];
+        if hints.locked {
+            lock_args.push(os("--check"));
+        }
         if offline {
             lock_args.push(os("--offline"));
         }
@@ -101,6 +105,8 @@ impl Resolver for UvResolver {
 ///
 /// * `--require-hashes` makes uv refuse anything that is not one of the locked digests.
 /// * `--compile-bytecode` stores `.pyc` files next to the sources (uv skips files that do not compile).
+/// * `--no-cache` stops uv keeping a second, extracted copy of every wheel in its cache (a store miss always
+///   downloads, even when uv had the wheel cached).
 /// * `--link-mode copy` makes the store own its bytes. With uv's default (hardlink), staged
 ///   files would share inodes with uv's cache, and making them read-only would change uv's files.
 #[derive(Clone, Debug, Default)]
@@ -134,6 +140,8 @@ impl Fetcher for UvFetcher {
             os("--require-hashes"),
             os("--link-mode"),
             os("copy"),
+            // The store is the only copy we want: without this uv also keeps every extracted wheel in its cache.
+            os("--no-cache"),
             // Compile once here; every venv then links the same .pyc files instead of compiling its own.
             os("--compile-bytecode"),
             os("--python"),
