@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
-use cairn_core::{Conflict, Decider, Decision, LinkMode, Proposal};
+use cairn_core::{Conflict, Decider, Decision, LinkMode, Proposal, StoreKey};
 use cairn_engine::{
     change_spec, AdoptEntry, AdoptOptions, AdoptOutcome, AuditReport, AutoDecider, DoctorReport, EntryInfo, Event,
-    FindingKind, GcOptions, GcReport, Options, PackageUse, ProjectInfo, Report, Reporter, VerifyReport,
+    FindingKind, GcOptions, GcReport, Options, PackageUse, ProjectInfo, Report, Reporter, UnifyReport, VerifyReport,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -171,6 +171,13 @@ enum Command {
         package: String,
         /// Only this version.
         version: Option<String>,
+    },
+    /// Find packages stored at several versions that some projects could do without: which version to keep,
+    /// which projects would have to move, and how much space that frees. Only reports; changes nothing.
+    /// Asks the resolver (uv) about each candidate, so it takes a few seconds per question.
+    Unify {
+        /// Only this package.
+        package: Option<String>,
     },
     /// Re-hash every store entry against the hashes recorded when it was stored.
     Verify {
@@ -333,6 +340,18 @@ impl Reporter for Printer {
             Event::Linking { name, version } => eprintln!("  + {name} {version}"),
             Event::ApplyingProposal(reason) => eprintln!("  fixing the manifest: {reason}"),
             Event::Adopting(dir) => eprintln!("== {}", dir.display()),
+            Event::Checking {
+                project,
+                name,
+                version,
+                n,
+                of,
+            } => {
+                // Many questions, one line: overwritten on a terminal, silent otherwise.
+                if self.tty {
+                    eprint!("\r\x1b[2K  [{n}/{of}] {name} {version} in {}", project.display());
+                }
+            }
             Event::Removing(names) => eprintln!("removing {}", names.join(", ")),
             Event::Upgrading([]) => eprintln!("upgrading all packages"),
             Event::Upgrading(names) => eprintln!("upgrading {}", names.join(", ")),
@@ -500,6 +519,15 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Who { package, version } => {
             let uses = engine.who(&package, version.as_deref())?;
             print!("{}", who_summary(&package, &uses));
+            return Ok(());
+        }
+        Command::Unify { package } => {
+            let r = engine.unify(package.as_deref(), cli.offline, &printer);
+            if std::io::stderr().is_terminal() {
+                eprint!("\r\x1b[2K"); // the one-line progress
+            }
+            let r = r?;
+            print!("{}", unify_summary(&r));
             return Ok(());
         }
         Command::Verify { baseline } => {
@@ -681,6 +709,56 @@ fn audit_summary(r: &AuditReport) -> String {
         if r.projects == 1 { "" } else { "s" },
         r.vulnerable.len()
     ));
+    out
+}
+
+fn unify_summary(r: &UnifyReport) -> String {
+    let mut out = String::new();
+    for g in &r.groups {
+        let versions = |v: &[(StoreKey, u64)]| {
+            v.iter()
+                .map(|(k, b)| format!("{} ({})", k.version, human_bytes(*b)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        out.push_str(&format!(
+            "{}  frees {}\n  keep  {}\n  drop  {}\n",
+            g.name.as_str(),
+            human_bytes(g.freed),
+            versions(&g.keep),
+            versions(&g.drop)
+        ));
+        for m in &g.moves {
+            out.push_str(&format!(
+                "  move  {}  {} -> {}\n",
+                m.project.project_dir.display(),
+                m.from.version,
+                m.to.version
+            ));
+        }
+    }
+    let total: u64 = r.groups.iter().map(|g| g.freed).sum();
+    if r.groups.is_empty() {
+        out.push_str(&match r.duplicated {
+            0 => "no package is stored at more than one version\n".to_string(),
+            n => format!("{n} package(s) are stored at several versions, but no project can use another one\n"),
+        });
+    } else {
+        out.push_str(&format!(
+            "\ncould free {} across {} package(s) once every project has moved and `cairn gc` has run.\nTo move one: cd into it and run `cairn serve 'NAME==VERSION'` (this pins that version in its manifest).\n",
+            human_bytes(total),
+            r.groups.len()
+        ));
+    }
+    out.push_str(&format!("{} question(s) asked", r.asked));
+    if r.unanswered > 0 {
+        out.push_str(&format!(
+            ", {} not answered and counted as no (first: {})",
+            r.unanswered,
+            r.first_unanswered.as_deref().unwrap_or("unknown")
+        ));
+    }
+    out.push('\n');
     out
 }
 
@@ -1190,6 +1268,49 @@ mod tests {
         );
         assert!(s.contains("/work/b  (env gone)"), "{s}");
         assert_eq!(who_summary("nope", &[]), "no project uses nope\n");
+    }
+
+    #[test]
+    fn unify_summary_names_what_to_keep_drop_and_move() {
+        use cairn_engine::{UnifyGroup, UnifyMove};
+        let (a, b) = (
+            StoreKey {
+                version: "1.26".into(),
+                ..key("numpy")
+            },
+            StoreKey {
+                version: "2.0".into(),
+                ..key("numpy")
+            },
+        );
+        let r = UnifyReport {
+            groups: vec![UnifyGroup {
+                name: a.name.clone(),
+                keep: vec![(b.clone(), 60 << 20)],
+                drop: vec![(a.clone(), 40 << 20)],
+                moves: vec![UnifyMove {
+                    project: project("/work/a", 0),
+                    from: a,
+                    to: b,
+                }],
+                freed: 40 << 20,
+            }],
+            duplicated: 1,
+            asked: 3,
+            unanswered: 1,
+            first_unanswered: Some("connection refused".into()),
+        };
+        let s = unify_summary(&r);
+        assert!(
+            s.contains("numpy  frees 40.0 MB") && s.contains("keep  2.0 (60.0 MB)"),
+            "{s}"
+        );
+        assert!(
+            s.contains("move  /work/a  1.26 -> 2.0") && s.contains("cairn serve 'NAME==VERSION'"),
+            "{s}"
+        );
+        assert!(s.contains("1 not answered") && s.contains("connection refused"), "{s}");
+        assert!(unify_summary(&UnifyReport::default()).contains("no package is stored at more than one version"));
     }
 
     fn key(name: &str) -> StoreKey {

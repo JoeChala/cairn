@@ -36,6 +36,8 @@ struct World {
     /// Downloads running right now, and the most there ever were at once.
     in_flight: AtomicUsize,
     peak: AtomicUsize,
+    /// What `accepts` answers: `None` = cannot tell, otherwise yes for exactly these versions.
+    accepts: Mutex<Option<Vec<String>>>,
     fail_fetch_for: Mutex<Option<String>>,
     fail_add: AtomicBool,
     /// While set, resolving conflicts until the manifest was given exactly this spec.
@@ -52,6 +54,7 @@ impl World {
             fetches: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
+            accepts: Mutex::new(None),
             fail_fetch_for: Mutex::new(None),
             fail_add: AtomicBool::new(false),
             fix: Mutex::new(None),
@@ -90,6 +93,13 @@ impl Ecosystem for Fake {
 
     fn env_dir(&self) -> &str {
         ".venv"
+    }
+    fn accepts(&self, _dir: &Path, _env: &Path, key: &StoreKey, _offline: bool) -> cairn_core::Accepts {
+        match &*self.w.accepts.lock().unwrap() {
+            None => cairn_core::Accepts::Unknown("cannot tell".into()),
+            Some(v) if v.contains(&key.version) => cairn_core::Accepts::Yes,
+            Some(_) => cairn_core::Accepts::No,
+        }
     }
     fn is_environment(&self, path: &Path) -> bool {
         path.join("pyvenv.cfg").is_file()
@@ -344,7 +354,7 @@ impl Reporter for Recorder {
             Event::Resolving => "resolve".to_string(),
             Event::Unlinking { name, version } => format!("unlink {name} {version}"),
             Event::Fetching { name, version, .. } => format!("fetch {name} {version}"),
-            Event::Adopting(_) | Event::Removing(_) | Event::Upgrading(_) => return,
+            Event::Adopting(_) | Event::Removing(_) | Event::Upgrading(_) | Event::Checking { .. } => return,
             Event::Fetched { .. } => return, // timing detail; sequences are asserted without it
             Event::Linking { name, version } => format!("link {name} {version}"),
             Event::ApplyingProposal(why) => format!("fix {why}"),
@@ -1862,6 +1872,81 @@ fn who_and_projects_answer_across_every_registered_project() {
         1,
         "b's env is gone but the registry still knows it held alpha"
     );
+}
+
+/// Three projects holding alpha at 1.0, 2.0 and 2.0; returns them in that order.
+fn three_versions(rig: &Rig) -> [PathBuf; 3] {
+    let dirs = ["a", "b", "c"].map(|n| rig.project(n));
+    for (dir, version) in dirs.iter().zip(["1.0", "2.0", "2.0"]) {
+        *rig.w.version.lock().unwrap() = version.into();
+        rig.serve(dir, &["alpha"]).unwrap();
+    }
+    dirs
+}
+
+#[test]
+fn unify_moves_the_odd_project_out_to_the_version_the_others_hold() {
+    let rig = Rig::new();
+    let [a, ..] = three_versions(&rig);
+    *rig.w.accepts.lock().unwrap() = Some(vec!["1.0".into(), "2.0".into()]);
+
+    let r = rig.engine.unify(None, false, &Silent).unwrap();
+    assert_eq!((r.duplicated, r.unanswered), (1, 0));
+    let g = &r.groups[0];
+    assert_eq!(g.name.as_str(), "alpha");
+    assert!(g.freed > 0 && g.keep.len() == 1 && g.drop.len() == 1);
+    // keeping 2.0 moves one project; keeping 1.0 would move two
+    assert_eq!(g.keep[0].0.version, "2.0");
+    assert_eq!(
+        (g.moves.len(), g.moves[0].project.project_dir.as_path()),
+        (1, a.as_path())
+    );
+    assert_eq!(
+        (g.moves[0].from.version.as_str(), g.moves[0].to.version.as_str()),
+        ("1.0", "2.0")
+    );
+    assert!(rig
+        .engine
+        .unify(Some("beta"), false, &Silent)
+        .unwrap()
+        .groups
+        .is_empty());
+    // It only reports: a's environment still has 1.0.
+    assert_eq!(read(&a, &format!("{SP}/alpha/__init__.py")), "version=1.0");
+}
+
+#[test]
+fn unify_reports_nothing_when_no_project_accepts_another_version() {
+    let rig = Rig::new();
+    three_versions(&rig);
+    *rig.w.accepts.lock().unwrap() = Some(vec![]);
+    let r = rig.engine.unify(None, false, &Silent).unwrap();
+    assert!(r.groups.is_empty());
+    assert_eq!(r.duplicated, 1, "still counted as stored twice");
+}
+
+#[test]
+fn unify_counts_questions_it_could_not_answer_as_no() {
+    let rig = Rig::new();
+    three_versions(&rig);
+    let r = rig.engine.unify(None, false, &Silent).unwrap(); // the fake cannot tell
+    assert!(r.groups.is_empty());
+    assert_eq!(
+        (r.asked, r.unanswered),
+        (3, 3),
+        "a asks about 2.0; b and c ask about 1.0"
+    );
+    assert_eq!(r.first_unanswered.as_deref(), Some("cannot tell"));
+}
+
+#[test]
+fn unify_ignores_a_project_whose_environment_is_gone() {
+    let rig = Rig::new();
+    let [a, ..] = three_versions(&rig);
+    *rig.w.accepts.lock().unwrap() = Some(vec!["1.0".into(), "2.0".into()]);
+    fs::remove_dir_all(a.join(".venv")).unwrap();
+    let r = rig.engine.unify(None, false, &Silent).unwrap();
+    assert_eq!(r.duplicated, 0, "only 2.0 is held by a live project");
 }
 
 #[test]

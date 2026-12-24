@@ -34,7 +34,9 @@ mod gc;
 mod import;
 pub use audit::{AuditEntry, AuditReport, NoAdvisories};
 mod projects;
+mod unify;
 pub use projects::{PackageUse, ProjectInfo};
+pub use unify::{UnifyGroup, UnifyMove, UnifyReport};
 mod verify;
 pub use gc::{EntryInfo, GcOptions, GcReport, RemovedEntry};
 pub use verify::{DamagedEntry, VerifyReport};
@@ -103,6 +105,14 @@ pub enum Event<'a> {
     ApplyingProposal(&'a str),
     /// `adopt` moves on to the next project.
     Adopting(&'a Path),
+    /// `unify` asks whether `project` could use `name` at `version`.
+    Checking {
+        project: &'a Path,
+        name: &'a str,
+        version: &'a str,
+        n: usize,
+        of: usize,
+    },
     Removing(&'a [String]),
     Upgrading(&'a [String]),
 }

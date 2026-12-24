@@ -136,6 +136,16 @@ cairn doctor                      # does the registry match reality?
   `target/` costs compile time; removing `node_modules/` costs an install, which needs the network unless your
   package manager has a cache. With pnpm the size shown can be larger than what removal frees, because most files
   are hardlinks into pnpm's own store. It needs no store and no registry.
+- **`cairn unify [PACKAGE]`** finds packages the store holds at several versions that some projects could do
+  without. For each package it picks the cheapest set of versions that still gives every project one it can use,
+  and lists which projects would have to move, from what to what, and how many bytes the dropped copies free.
+  "Can use" is asked of `uv` for each candidate (`uv lock --dry-run` with that version pinned, so the project's
+  own constraints and those of its dependencies both count; nothing is written), about a second per question.
+  Only versions already in the store are candidates. It reports and changes nothing; to move a project, run
+  `cairn serve 'name==version'` in it (that pins the version in its `pyproject.toml`) and then `cairn gc`. A
+  question that cannot be answered (no network, a broken project) counts as "no" and is reported. The resolution
+  is universal, so a version that does not fit every Python the project allows is "no" even if it would work on
+  yours.
 - **`cairn audit`** checks every package version your projects hold against [osv.dev](https://osv.dev), once per
   version rather than once per project, then lists the projects each hit affects. It exits 1 if anything has a
   known advisory, so it can gate CI. **Only the ecosystem, package name and version leave your machine**: no

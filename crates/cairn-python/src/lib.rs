@@ -150,6 +150,10 @@ impl Ecosystem for PythonEcosystem {
         format!("{}=={}", key.name.as_str(), key.version)
     }
 
+    fn accepts(&self, project_dir: &Path, env: &Path, key: &StoreKey, offline: bool) -> cairn_core::Accepts {
+        self.resolver.accepts(project_dir, env, key, offline)
+    }
+
     fn read_requirements(&self, m: &ManifestRef) -> Result<Requirements, EcoError> {
         let text = fs::read_to_string(&m.path).map_err(|e| EcoError(format!("read {}: {e}", m.path.display())))?;
         let doc: toml::Value =

@@ -103,6 +103,16 @@ pub enum ResolveError {
 }
 
 // ───────────── PORT 1: Ecosystem (what differs per language) ─────────────
+/// The answer to "could this project use that version?".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Accepts {
+    Yes,
+    /// The project's own constraints (or its dependencies') rule it out.
+    No,
+    /// The question could not be answered (no network, a tool failure); callers treat it as `No`.
+    Unknown(String),
+}
+
 pub trait Ecosystem: Send + Sync {
     fn id(&self) -> EcosystemId;
     /// Auto-detection: pyproject.toml / requirements.txt -> python, Cargo.toml -> rust.
@@ -152,6 +162,11 @@ pub trait Ecosystem: Send + Sync {
     /// Folder names `adopt` never searches (vendored code, caches, build output).
     fn skip_dirs(&self) -> &[&str] {
         &[]
+    }
+    /// Could the project in `project_dir` (environment `env`) run on `key` instead of what it holds now? Asks
+    /// the resolver; never changes the project. The default says it cannot tell.
+    fn accepts(&self, _project_dir: &Path, _env: &Path, _key: &StoreKey, _offline: bool) -> Accepts {
+        Accepts::Unknown("this language cannot tell".into())
     }
     /// One line of an exported list of what is installed.
     fn export_line(&self, key: &StoreKey) -> String {

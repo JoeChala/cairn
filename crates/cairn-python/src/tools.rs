@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use cairn_core::{
-    EcoError, EnvRoot, FetchError, Fetcher, LockSet, LockedPackage, ManifestEditor, ManifestRef, ProjectOpts,
+    Accepts, EcoError, EnvRoot, FetchError, Fetcher, LockSet, LockedPackage, ManifestEditor, ManifestRef, ProjectOpts,
     Requirements, ResolveError, ResolveHints, Resolver,
 };
 
@@ -32,6 +32,36 @@ fn project_dir(m: &ManifestRef) -> Result<PathBuf, String> {
 #[derive(Clone, Debug, Default)]
 pub struct UvResolver {
     pub(crate) uv: Uv,
+}
+
+impl UvResolver {
+    /// A dry run of `uv lock` with the package pinned to `key`'s version: nothing is written. Exit 0 is yes,
+    /// "No solution found" is no, anything else (network, a broken project) is not an answer.
+    /// The lock is universal, so a version that does not fit every Python the project declares is a no.
+    pub(crate) fn accepts(&self, dir: &Path, env: &Path, key: &cairn_core::StoreKey, offline: bool) -> Accepts {
+        let interp = match Interpreter::probe(&env_python(&EnvRoot(env.to_path_buf()))) {
+            Ok(i) => i,
+            Err(e) => return Accepts::Unknown(e),
+        };
+        let mut args = vec![
+            os("lock"),
+            os("--dry-run"),
+            os("--python"),
+            interp.path.into_os_string(),
+            os("--upgrade-package"),
+            OsString::from(format!("{}=={}", key.name.as_str(), key.version)),
+        ];
+        if offline {
+            args.push(os("--offline"));
+        }
+        match self.uv.run(args, dir) {
+            Ok(_) => Accepts::Yes,
+            Err(crate::uv::UvFailure::Failed { stderr, .. }) if stderr.to_lowercase().contains("no solution found") => {
+                Accepts::No
+            }
+            Err(e) => Accepts::Unknown(e.message().lines().last().unwrap_or_default().trim().to_string()),
+        }
+    }
 }
 
 impl Resolver for UvResolver {

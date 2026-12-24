@@ -122,7 +122,7 @@ Ordered by value. D1 to D3 have full ADRs in section 5.
 - Use it on real projects for two weeks before building more.
 
 **Next** (the order that makes cairn stand out: ADR-7, ADR-4, ADR-5, ADR-6)
-- `bench/` comparison against plain `uv` (ADR-7), then `cairn projects`, `cairn who`, `cairn audit` (ADR-4).
+- `bench/` comparison against plain `uv` (ADR-7), then `cairn projects`, `cairn who`, `cairn audit` (ADR-4), then `cairn unify` (ADR-8).
 - `cairn init --locked` for CI (ADR-5).
 - `cairn sweep` for stale `target/` folders (ADR-6).
 - Tune the download count (4, fixed) and re-time cold installs on a quiet network.
@@ -430,6 +430,38 @@ parallel, the walk then consumes results in plan order, so one failed download s
 linked (tested). A separate test of `uv pip install` for 40 pinned wheels with `xargs -P` took 15.4 s and 16.4 s with
 one job, and 7.2 s and 3.9 s with four; I did not check those runs' exit codes, so treat them as a hint, not proof.
 Not done: the end-to-end cold comparison with the old build (the network stalled for ten minutes; I stopped it).
+
+### ADR-8: `cairn unify`: fewer copies of the same package, chosen by a minimum hitting set
+
+**Status:** Accepted and built (report only). **Context:** the store holds one entry per version. Projects pin
+different versions of the same package mostly by accident (one locked last spring), and neither `uv` nor `gc` can
+see that. **Decision:** for one package at one variant let `U` be the versions some project holds, `size(v)` their
+bytes, and `A_i` the versions project `i` could use (its own plus every one the resolver accepts). Choose `S ⊆ U`
+minimising `Σ size(v)` subject to `S ∩ A_i ≠ ∅` for every `i`, then fewest projects moved, then lowest index. That is
+a minimum hitting set: exact over all subsets up to 16 candidates, greedy beyond (marked `shortcut:` in the code).
+The pure function is `choose` in `unify.rs`, tested on its own.
+
+**The oracle.** `Ecosystem::accepts(dir, env, key, offline) -> Yes | No | Unknown` (default: unknown). Python runs
+`uv lock --dry-run --python <venv> --upgrade-package name==version` in the project: exit 0 is yes, "No solution
+found" is no, anything else is unknown and counts as no. I tried writing a temporary copy of `pyproject.toml` with a
+`constraint-dependencies` entry first, and dropped it: `--dry-run` writes nothing, so no copy is needed, and path
+dependencies and workspaces keep working. Because uv's lock is universal, a version that does not fit every Python
+in `requires-python` is a no even when it would run on the project's own interpreter (numpy 2.2.6 was refused for
+`>=3.9`). That is conservative, and consistent with what `cairn init` would then do.
+
+**Rejected:** parsing `uv.lock` and evaluating PEP 440 specifiers ourselves (a version-matching engine to maintain, for
+an answer uv already gives exactly); querying the index for the list of versions (network and a much larger search;
+only versions already in the store are candidates); applying the plan (it would edit manifests in several projects
+at once; the report names the command instead, and `cairn serve 'name==version'` is verified to work).
+
+**Result.** Real run, three scratch projects holding idna 3.4, 3.22 and 3.6: it kept 3.22 and 3.6, dropped 3.4
+(495 KB) and named the one project that could move; six questions took about six seconds. After `cairn serve
+'idna==3.22'` in that project the question count fell to three and `cairn ls` showed 3.4 as unused. The saving is
+small here because idna is small; the point is the answer it gives for numpy-sized packages.
+
+**Not done:** only same-variant versions are candidates (a project on another interpreter cannot take a copy built for
+this one); versions are compared as text, so "newest" is not a tie-break; questions run one at a time; a project's
+other packages can change when it moves (uv may re-pin them) and the report does not list that; no `--apply`.
 
 ## 6. Not decided here
 
