@@ -91,7 +91,7 @@ Ordered by value. D1 to D3 have full ADRs in section 5.
 | D6 | Check the `uv` version at startup | Resolver relies on uv's `pylock.toml` output and error text; an unsupported uv fails confusingly | Small |
 | D7 | Split `cairn-cli/src/main.rs` (918 lines) and `engine/tests/engine.rs` (2,068 lines) by feature | One file holds printer, deciders, formatting and every command | Small |
 | D8 | Remove two stale crate dependencies | `cairn-python` lists `cairn-link` but never uses it; `cairn-link` needs `cairn-store` only in tests | Trivial |
-| D9 | Design parallel fetch before building it | Workers need a `Sync` lock guard and a progress display that is not one spinner | Medium |
+| D9 | Design parallel fetch before building it | **Done.** `SharedLock` is `Sync`, `Reporter` is `Sync`, the spinner shows only for a lone download | Medium |
 
 ### Evidence for D1: language knowledge inside `cairn-engine` (as found; fixed by ADR-1)
 
@@ -125,7 +125,7 @@ Ordered by value. D1 to D3 have full ADRs in section 5.
 - `bench/` comparison against plain `uv` (ADR-7), then `cairn projects`, `cairn who`, `cairn audit` (ADR-4).
 - `cairn init --locked` for CI (ADR-5).
 - `cairn sweep` for stale `target/` folders (ADR-6).
-- Parallel downloads (needs D9).
+- Tune the download count (4, fixed) and re-time cold installs on a quiet network.
 - `cairn mv <new-path>`: move a project and repair the venv's absolute paths (also removes the D4 failure mode).
 - Persist the chosen dependency groups and extras so `init` does not flip-flop; then `--group` can also install.
 - macOS in CI (hardlinks behave the same; untested).
@@ -419,7 +419,17 @@ are about 1.7 times slower in the one quiet run, because downloads are sequentia
 publish as a ranking. The honest pitch is therefore ADR-4 (cross-project features), not install speed or disk.
 At 20 projects (`N=20 bench/run.sh`) shared bytecode does show: cairn 475 MB, `uv sync --compile-bytecode` 1024 MB,
 `uv sync` 347 MB (which compiles nothing at install). Marginal cost per project: cairn about 7 MB, uv with bytecode
-about 43 MB. Open: parallel downloads (D9); runtime `__pycache__` growth in plain uv venvs is not measured.
+about 43 MB. Open: runtime `__pycache__` growth in plain uv venvs is not measured.
+
+Speed update. Profiling a repeat install of one project (17 packages, 7,300 files, store hit) with `strace -c`
+showed 60,567 `statx` calls: for each file the linker re-checked every parent folder, then checked the target.
+It now remembers which folders it has checked in the call, and tries the link first once the mode is known
+(`link` refuses to overwrite, so an existing file still takes the careful path). That cut `statx` to 8,478 and
+wall time from 0.34 s to 0.22 s. Downloads now run on up to four threads (`FETCH_JOBS`): `prefetch` fetches in
+parallel, the walk then consumes results in plan order, so one failed download still leaves every earlier package
+linked (tested). A separate test of `uv pip install` for 40 pinned wheels with `xargs -P` took 15.4 s and 16.4 s with
+one job, and 7.2 s and 3.9 s with four; I did not check those runs' exit codes, so treat them as a hint, not proof.
+Not done: the end-to-end cold comparison with the old build (the network stalled for ten minutes; I stopped it).
 
 ## 6. Not decided here
 

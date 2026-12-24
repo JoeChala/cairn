@@ -181,9 +181,12 @@ How to read it, honestly:
 - **The cold columns are mostly the network and are not a fair speed test.** The same downloads have taken from 12 s
   to 46 s for `uv sync` and from 20 s to 195 s for `cairn init` on identical input, and one earlier run died on a
   PyPI timeout. In the quietest of those runs cairn took about 1.7 times as long as uv (20.5 s against 11.9 s for
-  numpy + pandas + matplotlib), because it downloads one package at a time. Parallel downloads are on the backlog.
+  numpy + pandas + matplotlib), because it downloaded one package at a time. It now downloads four at once (see below); that has not been re-timed
+  end to end, because the network was too unreliable when I tried.
 - **Cairn is slower than `uv sync` for a repeat install** (2.4 s against 0.5 s for five projects, 3.7 s with
   bytecode): it links file by file and writes a receipt after every package, where uv clones whole directories.
+  Linking now skips re-checking every parent folder for each file, which took one project with 7,300 files from
+  0.34 s to 0.22 s (no `uv sync` number was taken in that run, so the gap to uv is not re-measured).
 - **Disk: a tie at 5 projects, a clear win over compiled venvs at 20.** The same script with `N=20` (the first five
   projects plus fifteen more built from a pool of ten packages):
 

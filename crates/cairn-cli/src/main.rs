@@ -311,7 +311,8 @@ impl Reporter for Printer {
             Event::Unlinking { name, version } => eprintln!("  - {name} {version}"),
             Event::Fetching { name, version, n, of } => {
                 eprintln!("  [{n}/{of}] downloading {name} {version}");
-                if self.tty {
+                // One spinner line cannot describe several downloads at once, so it is only for a lone download.
+                if self.tty && of == 1 {
                     if let Ok(mut g) = self.ticker.lock() {
                         *g = Some(Ticker::start());
                     }

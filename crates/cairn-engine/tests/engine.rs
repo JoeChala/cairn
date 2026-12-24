@@ -33,6 +33,9 @@ struct World {
     specs: Mutex<Vec<String>>,
     version: Mutex<String>,
     fetches: AtomicUsize,
+    /// Downloads running right now, and the most there ever were at once.
+    in_flight: AtomicUsize,
+    peak: AtomicUsize,
     fail_fetch_for: Mutex<Option<String>>,
     fail_add: AtomicBool,
     /// While set, resolving conflicts until the manifest was given exactly this spec.
@@ -47,6 +50,8 @@ impl World {
             specs: Mutex::new(Vec::new()),
             version: Mutex::new("1.0".into()),
             fetches: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
             fail_fetch_for: Mutex::new(None),
             fail_add: AtomicBool::new(false),
             fix: Mutex::new(None),
@@ -200,6 +205,10 @@ impl Fetcher for FakeFetcher {
     fn fetch(&self, pkg: &LockedPackage, env: &EnvRoot, staging: &Path) -> Result<(), FetchError> {
         assert!(env.0.join("pyvenv.cfg").is_file(), "fetch happens after the env exists");
         self.0.fetches.fetch_add(1, Ordering::SeqCst);
+        let now = self.0.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.0.peak.fetch_max(now, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(30)); // long enough for the others to start
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
         let name = pkg.key.name.as_str();
         // Half-write something first, so a failure proves the staging dir is cleaned up.
         let pkg_dir = staging.join(name);
@@ -415,6 +424,34 @@ fn a_second_project_reuses_the_store_and_downloads_nothing() {
 }
 
 #[test]
+fn downloads_overlap_and_one_failure_keeps_every_earlier_package() {
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    let names = ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"];
+    *rig.w.fail_fetch_for.lock().unwrap() = Some("p6".into());
+
+    let err = rig.serve(&dir, &names).unwrap_err();
+    assert!(matches!(err, EngineError::Fetch(_)), "{err}");
+    let peak = rig.w.peak.load(Ordering::SeqCst);
+    assert!(
+        (2..=4).contains(&peak),
+        "downloads should overlap, but never more than 4: {peak}"
+    );
+    for n in &names[..5] {
+        assert!(
+            dir.join(SP).join(n).is_dir(),
+            "{n} comes before the failure, so it is linked"
+        );
+    }
+    assert!(!dir.join(SP).join("p6").exists());
+    assert_eq!(fs::read_dir(rig.root.join("home/store/.staging")).unwrap().count(), 0);
+
+    *rig.w.fail_fetch_for.lock().unwrap() = None;
+    let r = rig.init(&dir).unwrap();
+    assert_eq!(r.linked, 3, "p6 to p8 are left");
+}
+
+#[test]
 fn running_again_changes_nothing() {
     let rig = Rig::new();
     let dir = rig.project("app");
@@ -438,7 +475,8 @@ fn an_upgrade_unlinks_the_old_version_first_so_the_new_files_do_not_collide() {
     assert_eq!((r.unlinked, r.fetched, r.linked), (1, 1, 1));
     assert_eq!(
         rec.0.into_inner().unwrap(),
-        ["resolve", "unlink alpha 1.0", "fetch alpha 2.0", "link alpha 2.0"]
+        // Downloads start before anything is unlinked (they run side by side); what must hold is unlink before link.
+        ["resolve", "fetch alpha 2.0", "unlink alpha 1.0", "link alpha 2.0"]
     );
     assert_eq!(read(&dir, &format!("{SP}/alpha/__init__.py")), "version=2.0");
     assert!(dir.join(SP).join("alpha-2.0.dist-info").is_dir() && !dir.join(SP).join("alpha-1.0.dist-info").exists());

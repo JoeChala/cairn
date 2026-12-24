@@ -237,13 +237,14 @@ pub trait EnvLayout: Send + Sync {
 /// Proof-of-lock tokens. They own an opaque guard (e.g. a locked file) and release it on drop.
 /// Only Store implementations are expected to mint them.
 pub struct SharedLock {
-    _guard: Box<dyn std::any::Any + Send>,
+    _guard: Box<dyn std::any::Any + Send + Sync>,
 }
 pub struct ExclusiveLock {
     _guard: Box<dyn std::any::Any + Send>,
 }
 impl SharedLock {
-    pub fn new(guard: impl std::any::Any + Send) -> Self {
+    /// `Sync` because several downloads borrow the same lock at once.
+    pub fn new(guard: impl std::any::Any + Send + Sync) -> Self {
         Self {
             _guard: Box::new(guard),
         }

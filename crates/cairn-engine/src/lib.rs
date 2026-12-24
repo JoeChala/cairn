@@ -13,12 +13,14 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use cairn_core::{
     plan, Advisories, AdvisoryError, AuditLog, Decider, EcoError, Ecosystem, EnvOpts, EnvRoot, FetchError, LinkError,
-    LinkMode, Linker, ManifestRef, ProjectId, ProjectOpts, ProjectRecord, Receipts, Registry, RegistryError,
-    ResolveError, ResolveHints, Step, Store, StoreError, StoreKey,
+    LinkMode, Linker, LockedPackage, ManifestRef, ProjectId, ProjectOpts, ProjectRecord, Receipts, Registry,
+    RegistryError, ResolveError, ResolveHints, SharedLock, Step, Store, StoreError, StoreKey,
 };
 
 mod adopt;
@@ -105,7 +107,12 @@ pub enum Event<'a> {
     Upgrading(&'a [String]),
 }
 
-pub trait Reporter {
+/// How many packages download at once. shortcut: fixed; measured 2-4x faster than one at a time on a
+/// 40-package set, not tuned further, and a slow link or a rate-limited index would want it lower.
+const FETCH_JOBS: usize = 4;
+
+/// `Sync` because downloads report from several threads.
+pub trait Reporter: Sync {
     fn event(&self, e: Event<'_>);
 }
 
@@ -480,7 +487,14 @@ impl Engine {
             modes: Vec::new(),
         };
 
-        let fetches = plan.steps.iter().filter(|s| matches!(s, Step::Fetch(_))).count();
+        // Downloads run side by side; the walk below then consumes them in plan order, so a failed download still
+        // leaves every earlier package linked, exactly as when they ran one at a time.
+        let to_fetch: Vec<&LockedPackage> = plan
+            .steps
+            .iter()
+            .filter_map(|s| if let Step::Fetch(p) = s { Some(p) } else { None })
+            .collect();
+        let mut fetched = self.prefetch(eco, &env, &to_fetch, &shared, rep).into_iter();
         let run = (|| -> Result<(), EngineError> {
             for step in &plan.steps {
                 match step {
@@ -495,28 +509,13 @@ impl Engine {
                         self.receipts.save(&env, &receipt)?;
                         report.unlinked += 1;
                     }
-                    Step::Fetch(pkg) => {
-                        let (name, version) = (pkg.key.name.as_str(), pkg.key.version.as_str());
-                        let n = report.fetched + 1;
-                        rep.event(Event::Fetching {
-                            name,
-                            version,
-                            n,
-                            of: fetches,
-                        });
-                        let started = Instant::now();
-                        let staging = self.store.stage(&pkg.key, &shared)?;
-                        eco.fetcher().fetch(pkg, &env, &staging.path)?;
-                        self.store.commit(staging, &shared)?; // a failed fetch drops `staging`: nothing is left behind
-                        report.fetched += 1;
-                        rep.event(Event::Fetched {
-                            name,
-                            version,
-                            n,
-                            of: fetches,
-                            bytes: self.store.get(&pkg.key).map_or(0, |a| gc::tree_size(&a.root)),
-                            elapsed: started.elapsed(),
-                        });
+                    Step::Fetch(_) => {
+                        match fetched.next().flatten() {
+                            Some(Ok(())) => report.fetched += 1,
+                            Some(Err(e)) => return Err(e),
+                            // Never started because an earlier download failed; that error is what to show.
+                            None => return Err(EngineError::Io("a download was skipped after another failed".into())),
+                        }
                     }
                     Step::Link(key) => {
                         rep.event(Event::Linking {
@@ -550,6 +549,66 @@ impl Engine {
         run?;
         registered?;
         Ok(report)
+    }
+
+    /// Runs the downloads on up to `FETCH_JOBS` threads. The result for each package is at its own index.
+    /// After a failure only packages *after* it are skipped, so everything before it still completes.
+    fn prefetch(
+        &self,
+        eco: &dyn Ecosystem,
+        env: &EnvRoot,
+        pkgs: &[&LockedPackage],
+        shared: &SharedLock,
+        rep: &dyn Reporter,
+    ) -> Vec<Option<Result<(), EngineError>>> {
+        let results: Mutex<Vec<Option<Result<(), EngineError>>>> = Mutex::new((0..pkgs.len()).map(|_| None).collect());
+        let (next, first_failed) = (AtomicUsize::new(0), AtomicUsize::new(usize::MAX));
+        std::thread::scope(|s| {
+            for _ in 0..FETCH_JOBS.min(pkgs.len()) {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    if i >= pkgs.len() || i > first_failed.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let r = self.fetch_one(eco, env, pkgs[i], shared, rep, i + 1, pkgs.len());
+                    if r.is_err() {
+                        first_failed.fetch_min(i, Ordering::SeqCst);
+                    }
+                    if let Ok(mut g) = results.lock() {
+                        g[i] = Some(r);
+                    }
+                });
+            }
+        });
+        results.into_inner().unwrap_or_default()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_one(
+        &self,
+        eco: &dyn Ecosystem,
+        env: &EnvRoot,
+        pkg: &LockedPackage,
+        shared: &SharedLock,
+        rep: &dyn Reporter,
+        n: usize,
+        of: usize,
+    ) -> Result<(), EngineError> {
+        let (name, version) = (pkg.key.name.as_str(), pkg.key.version.as_str());
+        rep.event(Event::Fetching { name, version, n, of });
+        let started = Instant::now();
+        let staging = self.store.stage(&pkg.key, shared)?;
+        eco.fetcher().fetch(pkg, env, &staging.path)?;
+        self.store.commit(staging, shared)?; // a failed fetch drops `staging`: nothing is left behind
+        rep.event(Event::Fetched {
+            name,
+            version,
+            n,
+            of,
+            bytes: self.store.get(&pkg.key).map_or(0, |a| gc::tree_size(&a.root)),
+            elapsed: started.elapsed(),
+        });
+        Ok(())
     }
 
     fn record(
