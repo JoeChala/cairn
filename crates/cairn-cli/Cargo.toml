@@ -17,6 +17,8 @@ cairn-store = { path = "../cairn-store" }
 cairn-link = { path = "../cairn-link" }
 cairn-registry = { path = "../cairn-registry" }
 cairn-python = { path = "../cairn-python" }
+cairn-osv = { path = "../cairn-osv" }
+cairn-sweep = { path = "../cairn-sweep" }
 clap = { version = "4", features = ["derive"] }
 
 [lints]

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use cairn_engine::{Engine, EngineError, FileAuditLog};
 use cairn_link::{receipt::JsonReceipts, FsLinker};
+use cairn_osv::OsvAdvisories;
 use cairn_python::PythonEcosystem;
 use cairn_registry::SqliteRegistry;
 use cairn_store::FsStore;
@@ -46,7 +47,8 @@ pub fn open_default(paths: &Paths) -> Result<Engine, EngineError> {
         Box::new(JsonReceipts),
         Box::new(SqliteRegistry::open(paths.registry_path())?),
     )
-    .with_audit(Box::new(FileAuditLog::new(paths.audit_path()))))
+    .with_audit(Box::new(FileAuditLog::new(paths.audit_path())))
+    .with_advisories(Box::new(OsvAdvisories::default())))
 }
 
 #[cfg(test)]

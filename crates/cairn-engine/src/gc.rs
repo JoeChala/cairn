@@ -240,7 +240,7 @@ impl FsProbe for DiskProbe<'_> {
 /// 3. A receipt that cannot be read (corrupt, or written by a newer cairn) -> **live**. "I can't
 ///    tell" must never be the reason packages are reclaimed from under a working environment.
 /// 4. A receipt with no id, or the same id -> **live**.
-fn env_is_live(receipts: &dyn Receipts, p: &ProjectRecord) -> bool {
+pub(crate) fn env_is_live(receipts: &dyn Receipts, p: &ProjectRecord) -> bool {
     if !receipts.path(&p.env).is_file() {
         return false;
     }

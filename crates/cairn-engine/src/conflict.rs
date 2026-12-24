@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cairn_core::{
-    AuditEvent, AuditLog, Decider, Decision, Ecosystem, LockSet, ManifestChange, ManifestRef, ProjectOpts,
+    Advisories, AuditEvent, AuditLog, Decider, Decision, Ecosystem, LockSet, ManifestChange, ManifestRef, ProjectOpts,
     ResolveError, ResolveHints,
 };
 
@@ -106,6 +106,11 @@ impl Engine {
         self
     }
 
+    pub fn with_advisories(mut self, a: Box<dyn Advisories>) -> Self {
+        self.advisories = a;
+        self
+    }
+
     /// Resolve, and on a conflict offer the ecosystem's proposals to the decider.
     pub(crate) fn resolve_with_proposals(
         &self,
@@ -121,7 +126,7 @@ impl Engine {
             let reqs = eco.read_requirements(manifest)?;
             let conflict = match eco.resolver().resolve(&reqs, hints) {
                 Ok(lock) => return Ok(lock),
-                Err(ResolveError::Conflict(c)) if rounds < MAX_ROUNDS => c,
+                Err(ResolveError::Conflict(c)) if rounds < MAX_ROUNDS && !hints.locked => c,
                 Err(e) => return Err(restore_then(snapshot, e.into())),
             };
 

@@ -11,12 +11,12 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use cairn_core::{Conflict, Decider, Decision, LinkMode, Proposal};
 use cairn_engine::{
-    change_spec, AdoptEntry, AdoptOptions, AdoptOutcome, AutoDecider, DoctorReport, EntryInfo, Event, FindingKind,
-    GcOptions, GcReport, Options, Report, Reporter, VerifyReport,
+    change_spec, AdoptEntry, AdoptOptions, AdoptOutcome, AuditReport, AutoDecider, DoctorReport, EntryInfo, Event,
+    FindingKind, GcOptions, GcReport, Options, PackageUse, ProjectInfo, Report, Reporter, VerifyReport,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -57,7 +57,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Set up .venv for the pyproject.toml in this folder.
-    Init,
+    Init {
+        /// For CI: fail if uv.lock is missing or out of date. Never changes pyproject.toml or uv.lock, never asks.
+        #[arg(long)]
+        locked: bool,
+    },
     /// Add packages to this folder's project and set up .venv.
     ///
     /// Without a pyproject.toml, one is created first. Without package names, behaves like `init`.
@@ -141,6 +145,32 @@ enum Command {
         /// Repair what is safe to repair (registry rows); everything else is only reported.
         #[arg(long)]
         fix: bool,
+    },
+    /// List every project cairn knows: where it is, how many packages it holds, when it was last seen.
+    Projects,
+    /// Find Cargo `target/` folders that can be rebuilt and have not been used lately.
+    /// Lists them by default; add --remove to delete the stale ones (asks once).
+    Sweep {
+        /// Where to look (default: the current folder).
+        roots: Vec<PathBuf>,
+        /// A folder is stale when nothing in it has changed for this many days.
+        #[arg(long, default_value_t = 30)]
+        older_than_days: u64,
+        /// Delete the stale folders.
+        #[arg(long)]
+        remove: bool,
+        /// With --remove: do not ask.
+        #[arg(long, requires = "remove")]
+        yes: bool,
+    },
+    /// Check every package version your projects hold against osv.dev and say which projects are affected.
+    /// Sends only package names and versions; exits 1 if any has a known advisory.
+    Audit,
+    /// Which projects use a package, and at which version.
+    Who {
+        package: String,
+        /// Only this version.
+        version: Option<String>,
     },
     /// Re-hash every store entry against the hashes recorded when it was stored.
     Verify {
@@ -352,20 +382,32 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         python: cli.python,
         link_mode: requested,
         offline: cli.offline,
+        locked: matches!(cli.command, Command::Init { locked: true }),
         group: None,
     };
     if let Command::Run { command } = &cli.command {
         return run_command(&dir, command); // needs no store or registry
     }
+    if let Command::Sweep {
+        roots,
+        older_than_days,
+        remove,
+        yes,
+    } = &cli.command
+    {
+        return sweep_command(roots, *older_than_days, *remove, *yes); // needs no store or registry
+    }
     let printer = Printer::new();
     let engine = wiring::open_default(&wiring::Paths::from_env()?)?;
-    let engine = if cli.auto {
+    let engine = if opts.locked {
+        engine // the default decider aborts: CI never asks and never edits
+    } else if cli.auto {
         engine.with_decider(Box::new(AutoDecider))
     } else {
         engine.with_decider(Box::new(AskDecider))
     };
     let report = match cli.command {
-        Command::Init => engine.init(&dir, &opts, &printer)?,
+        Command::Init { .. } => engine.init(&dir, &opts, &printer)?,
         Command::Serve { packages, group } => {
             let opts = Options {
                 group: group.name(),
@@ -441,6 +483,24 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             return Ok(());
         }
+        Command::Projects => {
+            print!("{}", projects_table(&engine.projects()?, SystemTime::now()));
+            return Ok(());
+        }
+        Command::Sweep { .. } => unreachable!("handled before the engine is opened"),
+        Command::Audit => {
+            let r = engine.audit()?;
+            print!("{}", audit_summary(&r));
+            if !r.vulnerable.is_empty() {
+                return Err(format!("{} package version(s) with known advisories", r.vulnerable.len()).into());
+            }
+            return Ok(());
+        }
+        Command::Who { package, version } => {
+            let uses = engine.who(&package, version.as_deref())?;
+            print!("{}", who_summary(&package, &uses));
+            return Ok(());
+        }
         Command::Verify { baseline } => {
             let r = engine.verify(baseline)?;
             println!("{}", verify_summary(&r));
@@ -456,6 +516,194 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     };
     println!("{}", summary(&report, requested));
     Ok(())
+}
+
+fn projects_table(rows: &[ProjectInfo], now: SystemTime) -> String {
+    if rows.is_empty() {
+        return "no projects yet: run `cairn init` or `cairn serve` in one\n".into();
+    }
+    let w = rows
+        .iter()
+        .map(|r| r.record.project_dir.display().to_string().len())
+        .max()
+        .unwrap_or(0)
+        .max(7);
+    let mut out = format!("{:<w$}  {:>8}  {:<9}  LAST SEEN\n", "PROJECT", "PACKAGES", "STATE");
+    for r in rows {
+        let age = now.duration_since(r.record.last_seen).unwrap_or_default().as_secs() / 86_400;
+        let seen = if age == 0 {
+            "today".to_string()
+        } else {
+            format!("{age}d ago")
+        };
+        out.push_str(&format!(
+            "{:<w$}  {:>8}  {:<9}  {seen}\n",
+            r.record.project_dir.display(),
+            r.packages,
+            if r.live { "ok" } else { "env gone" }
+        ));
+    }
+    out.push_str(&format!(
+        "{} project{}\n",
+        rows.len(),
+        if rows.len() == 1 { "" } else { "s" }
+    ));
+    out
+}
+
+fn sweep_command(
+    roots: &[PathBuf],
+    older_than_days: u64,
+    remove: bool,
+    yes: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let roots = if roots.is_empty() {
+        vec![PathBuf::from(".")]
+    } else {
+        roots.to_vec()
+    };
+    let (now, min_age) = (SystemTime::now(), days(older_than_days));
+    let (stale, kept): (Vec<_>, Vec<_>) = cairn_sweep::find(&roots)?
+        .into_iter()
+        .partition(|c| c.is_stale(now, min_age));
+    print!("{}", sweep_table(&stale, &kept, now));
+    if !remove || stale.is_empty() {
+        return Ok(());
+    }
+    let total: u64 = stale.iter().map(|c| c.bytes).sum();
+    if !yes {
+        if !std::io::stdin().is_terminal() {
+            return Err("not asking without a terminal: pass --yes to remove them".into());
+        }
+        eprint!(
+            "remove {} folder{} ({})? [y/N] ",
+            stale.len(),
+            if stale.len() == 1 { "" } else { "s" },
+            human_bytes(total)
+        );
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        if !matches!(line.trim(), "y" | "Y" | "yes") {
+            println!("nothing removed");
+            return Ok(());
+        }
+    }
+    let mut freed = 0;
+    let mut failed = 0;
+    for c in &stale {
+        match cairn_sweep::remove(c) {
+            Ok(()) => freed += c.bytes,
+            Err(e) => {
+                failed += 1;
+                eprintln!("could not remove {}: {e}", c.dir.display());
+            }
+        }
+    }
+    println!("removed {}, freed {}", stale.len() - failed, human_bytes(freed));
+    if failed > 0 {
+        return Err(format!("{failed} folder(s) could not be removed").into());
+    }
+    Ok(())
+}
+
+fn sweep_table(stale: &[cairn_sweep::Candidate], kept: &[cairn_sweep::Candidate], now: SystemTime) -> String {
+    if stale.is_empty() && kept.is_empty() {
+        return "no Cargo target folders found\n".into();
+    }
+    let mut out = String::new();
+    if !stale.is_empty() {
+        out.push_str(&format!("{:>9}  {:<10}  FOLDER\n", "SIZE", "LAST BUILD"));
+        for c in stale {
+            out.push_str(&format!(
+                "{:>9}  {:<10}  {}\n",
+                human_bytes(c.bytes),
+                format!("{}d ago", c.age(now).as_secs() / 86_400),
+                c.dir.display()
+            ));
+        }
+    }
+    let total: u64 = stale.iter().map(|c| c.bytes).sum();
+    let busy = kept.iter().filter(|c| c.in_use).count();
+    out.push_str(&format!(
+        "{} stale folder{}, {}",
+        stale.len(),
+        if stale.len() == 1 { "" } else { "s" },
+        human_bytes(total)
+    ));
+    if !kept.is_empty() {
+        out.push_str(&format!(
+            "; kept {} recent or busy ({}, {} building now)",
+            kept.len(),
+            human_bytes(kept.iter().map(|c| c.bytes).sum()),
+            busy
+        ));
+    }
+    out.push('\n');
+    if !stale.is_empty() {
+        out.push_str("add --remove to delete them\n");
+    }
+    out
+}
+
+fn audit_summary(r: &AuditReport) -> String {
+    let mut out = String::new();
+    for e in &r.vulnerable {
+        let shown: Vec<&str> = e.advisories.iter().take(4).map(String::as_str).collect();
+        let more = e.advisories.len().saturating_sub(shown.len());
+        out.push_str(&format!(
+            "{} {}: {} advisor{}: {}{}\n",
+            e.key.name.as_str(),
+            e.key.version,
+            e.advisories.len(),
+            if e.advisories.len() == 1 { "y" } else { "ies" },
+            shown.join(", "),
+            if more > 0 {
+                format!(" (+{more} more)")
+            } else {
+                String::new()
+            }
+        ));
+        out.push_str(&format!(
+            "    details: https://osv.dev/vulnerability/{}\n",
+            e.advisories[0]
+        ));
+        for (p, live) in &e.projects {
+            let note = if *live { "" } else { "  (env gone)" };
+            out.push_str(&format!("    used by {}{note}\n", p.project_dir.display()));
+        }
+    }
+    out.push_str(&format!(
+        "checked {} package version{} from {} project{}: {} with known advisories\n",
+        r.checked,
+        if r.checked == 1 { "" } else { "s" },
+        r.projects,
+        if r.projects == 1 { "" } else { "s" },
+        r.vulnerable.len()
+    ));
+    out
+}
+
+fn who_summary(package: &str, uses: &[PackageUse]) -> String {
+    if uses.is_empty() {
+        return format!("no project uses {package}\n");
+    }
+    let mut out = String::new();
+    let mut version = None;
+    for u in uses {
+        if version != Some(&u.key.version) {
+            let n = uses.iter().filter(|o| o.key.version == u.key.version).count();
+            out.push_str(&format!(
+                "{} {}  ({n} project{})\n",
+                u.key.name.as_str(),
+                u.key.version,
+                if n == 1 { "" } else { "s" }
+            ));
+            version = Some(&u.key.version);
+        }
+        let note = if u.live { "" } else { "  (env gone)" };
+        out.push_str(&format!("    {}{note}\n", u.project.project_dir.display()));
+    }
+    out
 }
 
 fn verify_summary(r: &VerifyReport) -> String {
@@ -806,6 +1054,139 @@ mod tests {
     use super::*;
     use cairn_core::{EcosystemId, PackageName, StoreKey, Variant};
     use cairn_engine::RemovedEntry;
+
+    fn project(dir: &str, days_ago: u64) -> cairn_core::ProjectRecord {
+        cairn_core::ProjectRecord {
+            id: cairn_core::ProjectId(dir.into()),
+            eco: EcosystemId::new("python"),
+            project_dir: dir.into(),
+            env: cairn_core::EnvRoot(PathBuf::from(dir).join(".venv")),
+            last_seen: SystemTime::now() - Duration::from_secs(days_ago * 86_400 + 60),
+        }
+    }
+
+    #[test]
+    fn the_projects_table_shows_state_and_age() {
+        let rows = vec![
+            ProjectInfo {
+                record: project("/work/a", 0),
+                packages: 12,
+                live: true,
+            },
+            ProjectInfo {
+                record: project("/work/old", 40),
+                packages: 3,
+                live: false,
+            },
+        ];
+        let t = projects_table(&rows, SystemTime::now());
+        assert!(t.contains("/work/a") && t.contains("12") && t.contains("today"), "{t}");
+        assert!(
+            t.contains("env gone") && t.contains("40d ago") && t.contains("2 projects"),
+            "{t}"
+        );
+        assert!(projects_table(&[], SystemTime::now()).starts_with("no projects"));
+    }
+
+    #[test]
+    fn the_audit_summary_names_advisories_and_the_projects_they_hit() {
+        let r = AuditReport {
+            checked: 14,
+            projects: 3,
+            vulnerable: vec![cairn_engine::AuditEntry {
+                key: key("urllib3"),
+                advisories: (1..=6).map(|i| format!("GHSA-{i}")).collect(),
+                projects: vec![(project("/work/a", 0), true), (project("/work/b", 0), false)],
+            }],
+        };
+        let s = audit_summary(&r);
+        assert!(
+            s.contains("urllib3 1.0: 6 advisories: GHSA-1, GHSA-2, GHSA-3, GHSA-4 (+2 more)"),
+            "{s}"
+        );
+        assert!(s.contains("https://osv.dev/vulnerability/GHSA-1"), "{s}");
+        assert!(
+            s.contains("used by /work/a\n") && s.contains("used by /work/b  (env gone)"),
+            "{s}"
+        );
+        assert!(
+            s.ends_with("checked 14 package versions from 3 projects: 1 with known advisories\n"),
+            "{s}"
+        );
+        let clean = audit_summary(&AuditReport {
+            checked: 1,
+            projects: 1,
+            vulnerable: vec![],
+        });
+        assert_eq!(
+            clean,
+            "checked 1 package version from 1 project: 0 with known advisories\n"
+        );
+    }
+
+    #[test]
+    fn the_sweep_table_lists_stale_folders_and_counts_what_it_keeps() {
+        let c = |dir: &str, mb: u64, days_ago: u64, in_use: bool| cairn_sweep::Candidate {
+            project: PathBuf::from(dir),
+            dir: PathBuf::from(dir).join("target"),
+            bytes: mb << 20,
+            last_used: SystemTime::now() - Duration::from_secs(days_ago * 86_400 + 60),
+            in_use,
+        };
+        let now = SystemTime::now();
+        let t = sweep_table(
+            &[c("/w/a", 512, 90, false)],
+            &[c("/w/b", 100, 2, false), c("/w/c", 50, 80, true)],
+            now,
+        );
+        assert!(
+            t.contains("512.0 MB") && t.contains("90d ago") && t.contains("/w/a/target"),
+            "{t}"
+        );
+        assert!(
+            t.contains("1 stale folder, 512.0 MB; kept 2 recent or busy (150.0 MB, 1 building now)"),
+            "{t}"
+        );
+        assert!(t.contains("add --remove"), "{t}");
+        assert_eq!(sweep_table(&[], &[], now), "no Cargo target folders found\n");
+    }
+
+    #[test]
+    fn who_groups_projects_by_version() {
+        let uses = vec![
+            PackageUse {
+                project: project("/work/a", 0),
+                key: StoreKey {
+                    version: "2.0".into(),
+                    ..key("urllib3")
+                },
+                live: true,
+            },
+            PackageUse {
+                project: project("/work/b", 0),
+                key: StoreKey {
+                    version: "2.0".into(),
+                    ..key("urllib3")
+                },
+                live: false,
+            },
+            PackageUse {
+                project: project("/work/c", 0),
+                key: StoreKey {
+                    version: "1.26".into(),
+                    ..key("urllib3")
+                },
+                live: true,
+            },
+        ];
+        let s = who_summary("urllib3", &uses);
+        assert!(
+            s.contains("urllib3 2.0  (2 projects)") && s.contains("urllib3 1.26  (1 project)"),
+            "{s}"
+        );
+        assert!(s.contains("/work/b  (env gone)"), "{s}");
+        assert_eq!(who_summary("nope", &[]), "no project uses nope\n");
+    }
 
     fn key(name: &str) -> StoreKey {
         StoreKey {

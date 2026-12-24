@@ -1737,6 +1737,48 @@ fn verify_finds_a_tampered_store_file_and_baseline_trusts_old_entries() {
     );
 }
 
+struct FakeAdvisories {
+    asked: Arc<Mutex<Vec<StoreKey>>>,
+}
+impl cairn_core::Advisories for FakeAdvisories {
+    fn check(&self, packages: &[StoreKey]) -> Result<Vec<(StoreKey, Vec<String>)>, cairn_core::AdvisoryError> {
+        *self.asked.lock().unwrap() = packages.to_vec();
+        Ok(packages
+            .iter()
+            .filter(|k| k.name.as_str() == "alpha")
+            .map(|k| (k.clone(), vec!["GHSA-b".into(), "GHSA-a".into()]))
+            .collect())
+    }
+}
+
+#[test]
+fn audit_asks_once_per_version_and_names_every_project_that_holds_a_hit() {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let rig = Rig::new_with(|e| e.with_advisories(Box::new(FakeAdvisories { asked: asked.clone() })));
+    let (a, b) = two_projects(&rig);
+    let r = rig.engine.audit().unwrap();
+    assert_eq!(
+        (r.checked, r.projects),
+        (2, 2),
+        "alpha and beta, each once, though alpha is in two projects"
+    );
+    assert_eq!(asked.lock().unwrap().len(), 2);
+    assert_eq!(r.vulnerable.len(), 1);
+    let hit = &r.vulnerable[0];
+    assert_eq!(hit.advisories, vec!["GHSA-a", "GHSA-b"], "sorted");
+    let dirs: Vec<&Path> = hit.projects.iter().map(|(p, _)| p.project_dir.as_path()).collect();
+    assert_eq!(dirs, vec![a.as_path(), b.as_path()]);
+}
+
+#[test]
+fn audit_without_an_advisory_source_says_so_instead_of_reporting_all_clear() {
+    let rig = Rig::new();
+    let a = rig.project("a");
+    rig.serve(&a, &["alpha"]).unwrap();
+    let err = rig.engine.audit().unwrap_err();
+    assert!(err.to_string().contains("no advisory source"), "{err}");
+}
+
 fn walk(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for e in fs::read_dir(dir).unwrap() {
@@ -1748,4 +1790,58 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+#[test]
+fn who_and_projects_answer_across_every_registered_project() {
+    let rig = Rig::new();
+    let (a, b) = two_projects(&rig);
+
+    let alpha = rig.engine.who("alpha", None).unwrap();
+    assert_eq!(alpha.len(), 2, "both projects hold alpha");
+    assert_eq!(rig.engine.who("beta", None).unwrap().len(), 1, "only a holds beta");
+    let v = alpha[0].key.version.clone();
+    assert_eq!(rig.engine.who("alpha", Some(&v)).unwrap().len(), 2);
+    assert!(rig.engine.who("alpha", Some("0.0.0-nope")).unwrap().is_empty());
+    assert!(rig.engine.who("nothing", None).unwrap().is_empty());
+
+    let projects = rig.engine.projects().unwrap();
+    assert_eq!(projects.len(), 2);
+    assert!(projects.iter().all(|p| p.live));
+    let count = |dir: &Path| projects.iter().find(|p| p.record.project_dir == dir).unwrap().packages;
+    assert_eq!((count(&a), count(&b)), (2, 1));
+
+    fs::remove_dir_all(b.join(".venv")).unwrap();
+    let gone: Vec<_> = rig
+        .engine
+        .who("alpha", None)
+        .unwrap()
+        .into_iter()
+        .filter(|u| !u.live)
+        .collect();
+    assert_eq!(
+        gone.len(),
+        1,
+        "b's env is gone but the registry still knows it held alpha"
+    );
+}
+
+#[test]
+fn locked_mode_never_applies_a_proposal_even_when_the_decider_would() {
+    let rig = Rig::new_with(|e| e.with_decider(Box::new(AutoDecider)));
+    let (dir, before) = conflicted(&rig);
+    let opts = Options {
+        locked: true,
+        ..Options::default()
+    };
+    let err = rig.engine.init(&dir, &opts, &Silent).unwrap_err();
+    assert!(
+        matches!(err, EngineError::Resolve(cairn_core::ResolveError::Conflict(_))),
+        "{err}"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("pyproject.toml")).unwrap(),
+        before,
+        "no edit in CI"
+    );
 }

@@ -1,0 +1,12 @@
+[package]
+name = "cairn-sweep"
+description = "Finds and removes stale build folders (Cargo `target/`) for cairn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

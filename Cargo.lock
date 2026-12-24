@@ -101,15 +101,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-osv"
+version = "0.0.1"
+dependencies = [
+ "cairn-core",
+ "serde_json",
+]
+
+[[package]]
 name = "cairn-pm"
 version = "0.0.1"
 dependencies = [
  "cairn-core",
  "cairn-engine",
  "cairn-link",
+ "cairn-osv",
  "cairn-python",
  "cairn-registry",
  "cairn-store",
+ "cairn-sweep",
  "clap",
 ]
 
@@ -139,6 +149,10 @@ dependencies = [
  "cairn-core",
  "sha2",
 ]
+
+[[package]]
+name = "cairn-sweep"
+version = "0.0.1"
 
 [[package]]
 name = "cc"

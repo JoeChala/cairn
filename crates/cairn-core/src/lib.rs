@@ -85,6 +85,8 @@ pub struct StoreError(pub String);
 pub struct LinkError(pub String);
 #[derive(Debug)]
 pub struct RegistryError(pub String);
+#[derive(Debug)]
+pub struct AdvisoryError(pub String);
 
 #[derive(Clone, Debug)]
 pub struct Conflict {
@@ -165,6 +167,8 @@ pub trait Ecosystem: Send + Sync {
 pub struct ResolveHints {
     pub prefer_locked: Option<LockSet>,
     pub offline: bool,
+    /// CI mode: the lock must already be up to date. Resolving may not write it, and a conflict is an error.
+    pub locked: bool,
     /// The environment the result will be installed into (Python: selects the interpreter and ABI).
     pub env: Option<EnvRoot>,
 }
@@ -432,6 +436,15 @@ pub enum AuditEvent {
 }
 pub trait AuditLog: Send + Sync {
     fn record(&self, e: &AuditEvent);
+}
+
+// ───────────── PORT 6: Advisories (known vulnerabilities) ─────────────
+/// Asks a vulnerability database about package versions. Only the ecosystem, name and version of each package
+/// may leave the machine: no project names, no paths.
+pub trait Advisories: Send + Sync {
+    /// For each package that has known advisories, its advisory ids. Packages with none are left out.
+    /// Several keys that differ only by variant count once.
+    fn check(&self, packages: &[StoreKey]) -> Result<Vec<(StoreKey, Vec<String>)>, AdvisoryError>;
 }
 
 // ───────────── Pure planner with typestate ─────────────

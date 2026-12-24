@@ -16,9 +16,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use cairn_core::{
-    plan, AuditLog, Decider, EcoError, Ecosystem, EnvOpts, EnvRoot, FetchError, LinkError, LinkMode, Linker,
-    ManifestRef, ProjectId, ProjectOpts, ProjectRecord, Receipts, Registry, RegistryError, ResolveError, ResolveHints,
-    Step, Store, StoreError, StoreKey,
+    plan, Advisories, AdvisoryError, AuditLog, Decider, EcoError, Ecosystem, EnvOpts, EnvRoot, FetchError, LinkError,
+    LinkMode, Linker, ManifestRef, ProjectId, ProjectOpts, ProjectRecord, Receipts, Registry, RegistryError,
+    ResolveError, ResolveHints, Step, Store, StoreError, StoreKey,
 };
 
 mod adopt;
@@ -27,8 +27,12 @@ mod conflict;
 pub use conflict::{change_spec, AbortDecider, AutoDecider, FileAuditLog, NoAudit, MAX_ROUNDS};
 mod doctor;
 pub use doctor::{DoctorReport, Finding, FindingKind};
+mod audit;
 mod gc;
 mod import;
+pub use audit::{AuditEntry, AuditReport, NoAdvisories};
+mod projects;
+pub use projects::{PackageUse, ProjectInfo};
 mod verify;
 pub use gc::{EntryInfo, GcOptions, GcReport, RemovedEntry};
 pub use verify::{DamagedEntry, VerifyReport};
@@ -43,6 +47,8 @@ pub struct Options {
     pub python: Option<String>,
     pub link_mode: LinkMode,
     pub offline: bool,
+    /// CI mode (`init --locked`): fail if the lock is missing or stale, never edit the manifest or lock, never ask.
+    pub locked: bool,
     /// Dependency group for `serve` and `remove` (`--dev` / `--group`); `None` = the main dependencies.
     pub group: Option<String>,
 }
@@ -54,6 +60,7 @@ impl Default for Options {
             python: None,
             link_mode: LinkMode::Hardlink,
             offline: false,
+            locked: false,
             group: None,
         }
     }
@@ -144,6 +151,7 @@ pub enum EngineError {
     Store(StoreError),
     Link(LinkError),
     Registry(RegistryError),
+    Advisory(AdvisoryError),
     Requirements(String),
     Io(String),
 }
@@ -202,6 +210,7 @@ impl fmt::Display for EngineError {
             Self::Store(e) => write!(f, "store: {}", e.0),
             Self::Link(e) => write!(f, "link: {}", e.0),
             Self::Registry(e) => write!(f, "registry: {}", e.0),
+            Self::Advisory(e) => write!(f, "advisories: {}", e.0),
             Self::Requirements(m) => write!(f, "{m}"),
             Self::Io(m) => write!(f, "{m}"),
         }
@@ -212,7 +221,7 @@ impl std::error::Error for EngineError {}
 macro_rules! from_err {
     ($($t:ty => $v:ident),*) => { $(impl From<$t> for EngineError { fn from(e: $t) -> Self { Self::$v(e) } })* };
 }
-from_err!(EcoError => Eco, ResolveError => Resolve, FetchError => Fetch, StoreError => Store, LinkError => Link, RegistryError => Registry);
+from_err!(EcoError => Eco, ResolveError => Resolve, FetchError => Fetch, StoreError => Store, LinkError => Link, RegistryError => Registry, AdvisoryError => Advisory);
 
 // ───────────── the engine ─────────────
 
@@ -224,6 +233,7 @@ pub struct Engine {
     registry: Box<dyn Registry>,
     decider: Box<dyn Decider>,
     audit: Box<dyn AuditLog>,
+    advisories: Box<dyn Advisories>,
 }
 
 impl Engine {
@@ -242,6 +252,7 @@ impl Engine {
             registry,
             decider: Box::new(AbortDecider),
             audit: Box::new(NoAudit),
+            advisories: Box::new(NoAdvisories),
         }
     }
 
@@ -436,6 +447,7 @@ impl Engine {
             &ResolveHints {
                 prefer_locked: None,
                 offline: opts.offline,
+                locked: opts.locked,
                 env: Some(env.clone()),
             },
             rep,

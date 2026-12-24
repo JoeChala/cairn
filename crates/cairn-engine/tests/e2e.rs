@@ -400,3 +400,40 @@ fn dev_group_packages_can_be_added_and_removed_in_their_own_group() {
     rig.engine.remove(&dir, &["idna".into()], &dev, &Silent).unwrap();
     assert!(!fs::read_to_string(dir.join("pyproject.toml")).unwrap().contains("idna"));
 }
+
+#[test]
+#[ignore = "needs uv and network"]
+fn locked_init_installs_from_a_fresh_lock_and_refuses_a_stale_one_without_touching_anything() {
+    let rig = Rig::new();
+    let dir = rig.project("app");
+    rig.serve(&dir, &["six"]).unwrap();
+    let locked = Options {
+        locked: true,
+        ..rig.opts()
+    };
+    fs::remove_dir_all(dir.join(".venv")).unwrap();
+    rig.engine.init(&dir, &locked, &Silent).expect("a fresh lock installs");
+    assert_eq!(python(&dir, "import six; print(six.__name__)"), "six");
+
+    // Someone edits the manifest and forgets to lock.
+    let manifest = dir.join("pyproject.toml");
+    let edited = fs::read_to_string(&manifest)
+        .unwrap()
+        .replace("\"six", "\"idna\", \"six");
+    fs::write(&manifest, &edited).unwrap();
+    let lock_before = fs::read(dir.join("uv.lock")).unwrap();
+    let err = rig.engine.init(&dir, &locked, &Silent).unwrap_err().to_string();
+    assert!(err.contains("needs to be updated"), "{err}");
+    assert_eq!(
+        fs::read(dir.join("uv.lock")).unwrap(),
+        lock_before,
+        "the lock is not rewritten"
+    );
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), edited);
+
+    // And no lock at all.
+    fs::remove_file(dir.join("uv.lock")).unwrap();
+    let err = rig.engine.init(&dir, &locked, &Silent).unwrap_err().to_string();
+    assert!(err.contains("Unable to find lockfile"), "{err}");
+    assert!(!dir.join("uv.lock").exists(), "a missing lock is not created in CI");
+}
