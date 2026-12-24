@@ -121,17 +121,17 @@ Ordered by value. D1 to D3 have full ADRs in section 5.
 - Tag `0.1.0`; build Linux release binaries in CI; publish `cairn-pm`.
 - Use it on real projects for two weeks before building more.
 
-**Next**
-- `cairn projects`: list known projects with last-seen time and size (the registry already has it).
-- `cairn verify` (needs D3).
+**Next** (the order that makes cairn stand out: ADR-7, ADR-4, ADR-5, ADR-6)
+- `bench/` comparison against plain `uv` (ADR-7), then `cairn projects`, `cairn who`, `cairn audit` (ADR-4).
+- `cairn init --locked` for CI (ADR-5).
+- `cairn sweep` for stale `target/` folders (ADR-6).
 - Parallel downloads (needs D9).
 - `cairn mv <new-path>`: move a project and repair the venv's absolute paths (also removes the D4 failure mode).
 - Persist the chosen dependency groups and extras so `init` does not flip-flop; then `--group` can also install.
 - macOS in CI (hardlinks behave the same; untested).
 
 **Later**
-- Cargo: share nothing the registry already shares. The real cost in Rust is each project's `target/`; the useful
-  tool is a sweeper (`cairn sweep`) that finds stale `target/` folders, shows sizes and removes the old ones.
+- A real Cargo ecosystem (see ADR-6 for why `sweep` comes first and may be enough).
 - Byte-level download progress (cairn would download wheels itself instead of through `uv pip install`).
 - Editable, path and VCS dependencies (these break the "entries are immutable" rule, so they need their own design).
 - `--json` output, shell completions, a config file: only once something consumes them.
@@ -270,6 +270,149 @@ one more thing to keep in step with the store layout. Revisit if per-file hashin
   link; reporting first is enough to find out whether damage ever happens.
 - *The manifest is not tamper-proof.* It sits beside the entry, so a process that can rewrite files as root can
   rewrite the manifest too. It catches bit rot, a crashed write and an accidental edit, not an attacker.
+
+### ADR-4: Position cairn on what `uv` cannot do: questions across projects
+
+**Status:** Proposed  **Date:** 2026-12-19  **Deciders:** project owner
+
+**Context.** `uv` already keeps a global cache and hardlinks wheels from it into each venv, so "shared store" alone
+is not a reason to choose cairn. What `uv` does not have is a **registry of every project on the machine** plus a
+receipt of what each one holds. That makes cairn the only tool that can answer questions about *all* projects at
+once, and that is where new features should go. Today the registry is used only by `gc`, `ls`, `stats` and `doctor`.
+
+**Decision.** Build the cross-project features in this order, each small and each useful without the next:
+1. `cairn projects`: every known project, last seen, size on disk, number of packages. (Registry already has it.)
+2. `cairn who <package> [version]`: which projects use it, at which version. Offline. Needs one new `Registry`
+   method that reads `set_env_contents` back out (`projects_using(name)`), or a scan of receipts.
+3. `cairn audit`: check each *distinct* (name, version) in the store once against OSV (one HTTP request per batch,
+   not per project), then use `who` to say which projects are hit. This is the feature `uv` cannot match, since it
+   would audit each project separately.
+4. Later, and only after `who` has proved useful: `cairn upgrade --package urllib3` across every project that uses it.
+
+| | A: stay a better installer | B: cross-project queries | C: become a full project tool (build, publish, run scripts) |
+|---|---|---|---|
+| Complexity | none | low to medium | high, overlaps `uv` |
+| Differentiation | weak: `uv` is faster at install | strong: needs the registry | none |
+| Risk | users see no reason to switch | `audit` adds an HTTP dependency | maintaining a second `uv` |
+
+**Trade-offs.** `audit` is the only item that touches the network and needs a client crate (or a call to `curl`);
+that is why it is third, not first. `who` and `projects` can ship alone in a day.
+
+**Consequences.** Easier: a clear sentence for the README ("find and fix a vulnerable package across every project
+on your machine"). Harder: the registry must stay accurate, so `doctor` matters more. Revisit `audit` if OSV's
+terms or API change; the data source should sit behind a small trait.
+
+**Action items**
+1. [x] `cairn projects`. No new `Registry` method was needed: `referenced_keys` already reads the contents back.
+2. [x] `cairn who <package> [version]`, matching names through `Ecosystem::normalize_name`. Size per project was
+   left out: venvs are hardlinks of the store, so a per-project size would double count what `ls` already shows.
+3. [x] `cairn audit` behind an `Advisories` port (core), implemented by the new `cairn-osv` crate and faked in the
+   engine tests. Choices: the transport is `curl` (no HTTP/TLS stack in cairn; the transport is injectable, so
+   its tests never touch the network); only packages that registered projects hold are checked, not every store
+   entry; the default source is `NoAdvisories`, which errors instead of reporting "all clear"; it exits 1 on a hit.
+   Not done: severity, fixed-in versions and OSV's paging for a package with hundreds of advisories.
+4. [ ] A reproducible comparison against plain `uv` (see ADR-7) so the README's claims are measured.
+
+### ADR-5: A CI mode: `--locked`
+
+**Status:** Proposed  **Date:** 2026-12-19  **Deciders:** project owner
+
+**Context.** `cairn init` and `serve` may rewrite `uv.lock` and may ask questions. A CI job needs the opposite: fail
+if the lock is stale, never prompt, never change a file. Without it nobody can put cairn in a pipeline, and a
+pipeline is where a shared store pays off (cache one directory, reuse it across jobs).
+
+**Decision.** `cairn init --locked`: do not run `uv lock`; fail if `uv.lock` is missing or does not match
+`pyproject.toml` (`uv lock --check`); never prompt (conflicts abort); never write the manifest. Document
+`CAIRN_HOME` as the directory to cache in CI.
+
+| | A: nothing | B: `--locked` on `init` | C: a separate `cairn ci` command |
+|---|---|---|---|
+| Complexity | none | low, one flag through `ResolveHints` | medium, a second code path |
+| Effect | no CI story | CI gets reproducible, read-only runs | same, with more to maintain |
+
+**Consequences.** Easier: CI adoption, and a test that proves `init` is deterministic. Harder: one more mode to test.
+
+**Action items**
+1. [x] Flag on `init`; the engine passes `locked` to the resolver in `ResolveHints`. The Python resolver runs
+   `uv lock --check` instead of `uv lock`. The conflict-proposal loop is skipped when `locked`, so nothing asks
+   and nothing edits, whatever decider is installed.
+2. [x] Tests: the engine test (a conflict plus `AutoDecider` still errors and leaves the manifest alone) and an
+   e2e test against real uv (a fresh lock installs; a stale lock and a missing lock fail and change nothing).
+3. [x] README "In CI" section with a cache example. The example is untested in an actual workflow.
+
+Not done: a `serve --locked` (it exists to edit the manifest, so it has no meaning) and a check that
+`uv.lock` is up to date with the *installed* environment beyond what `uv lock --check` verifies.
+
+### ADR-6: `cairn sweep` instead of a Cargo store
+
+**Status:** Proposed  **Date:** 2026-12-19  **Deciders:** project owner
+
+**Context.** The first design said cairn would one day manage Rust too. Cargo already shares downloaded sources
+(`~/.cargo/registry`); the disk goes to each project's `target/` directory, which often holds several GB of build
+output that is rebuilt on demand. Sharing build artifacts between projects is a hard problem (`sccache` exists for
+it). A sweeper is not hard.
+
+**Decision.** `cairn sweep [--older-than 30d] [--dry-run]`: find directories with a `Cargo.toml` and a `target/`
+(and, later, `node_modules` next to a `package.json`) under the roots you give it or the registry's known
+project dirs, show size and last-modified, and remove the stale ones. This needs no `Ecosystem` and no store.
+
+| | A: a Cargo ecosystem with a shared store | B: `sweep` | C: nothing |
+|---|---|---|---|
+| Complexity | very high (build artifacts depend on flags and paths) | low | none |
+| Disk saved | maybe large, unproven | large for stale projects, immediate | none |
+| Risk | corrupts builds | deletes a build you wanted (it is rebuildable) | none |
+
+**Consequences.** Easier: a visible win for the Rust projects already on this machine, and it makes "multi-language"
+true without a second dependency model. Harder: deleting is outward-facing, so `--dry-run` is the default and the
+real run asks once.
+
+**Action items**
+1. [x] Walk, size and age; table output. The default is a listing; `--remove` deletes and asks once (the ADR's
+   `--dry-run` default, turned around so the safe behaviour needs no flag). Built as the small `cairn-sweep` crate
+   with a table of (marker file, folder) pairs, so `node_modules` next to `package.json` is one more row.
+2. [x] Skips a `target/` whose `.cargo-lock` is held by a running build (`File::try_lock`, stable since Rust 1.89,
+   which is the MSRV), and anything newer than the cutoff. Size counts a hardlinked file once; age is the newest
+   file inside. A read-only listing of `~/Desktop/Projects` found 4 stale folders, 1.8 GB, in under a second.
+
+Not done: `node_modules`, a configurable search depth (fixed at 8, marked `shortcut:` in the code), and treating a
+`target/` shared through `CARGO_TARGET_DIR` outside the project (it is not next to a `Cargo.toml`, so it is not found).
+
+### ADR-7: Prove the value before adding more; and do not build a content-addressed store
+
+**Status:** Accepted  **Date:** 2026-12-19  **Deciders:** project owner
+
+**Context.** Two questions about the store's design came up: would file-level deduplication (as pnpm does) save
+space, and does cairn actually beat plain `uv`? Neither had a number.
+
+**Measured.** Three scratch projects with different versions of `requests`, `urllib3`, `idna`, `certifi`,
+`charset-normalizer`, `flask`, `jinja2`, `werkzeug` and `click` (20.8 MB in the store). Hashing every file: 3.3 %
+of the bytes are duplicates across entries, 6.5 % if `.pyc` files (which embed source timestamps) are left out.
+
+**Decision.** Do **not** move to a content-addressed file store. A saving of 3 to 7 % does not pay for a new store
+layout, a migration, and a harder `gc`. Instead add `bench/`: a script that installs the same set of projects with
+plain `uv` and with cairn, and reports disk used and time for first install and for a repeat install. Publish those
+numbers in the README, whichever way they come out.
+
+**Consequences.** Easier: claims in the README are numbers anyone can rerun. Harder: the numbers may show that, for a
+single project, cairn is no faster than `uv`; the honest pitch is then disk and cross-project features (ADR-4).
+Revisit CAS only if a different workload (large ML wheels sharing blobs, for example) shows a saving of 25 % or more.
+
+**Action items**
+1. [x] `bench/run.sh` with a fixed list of requirements; output as a Markdown table.
+2. [x] README section "How it compares", with the machine and `uv` version stated.
+
+**Result (first run).** The measurement found a problem, not a win. Cairn used 617 MB against uv's 272 MB for five
+projects, because `uv pip install --target` leaves every wheel in uv's own cache as well as in cairn's store.
+With uv's cache switched off for two small projects the total fell from 130 MB to 72 MB. The fix is `--no-cache` on
+the install step (`UvFetcher`), at the price that a store miss always downloads, even if uv had the wheel cached.
+**Fixed:** `--no-cache` is in. Two projects (requests + numpy) now take 75 MB instead of 130 MB. Rerun on five
+projects: cairn 370 MB, `uv sync` 272 MB, `uv sync --compile-bytecode` 382 MB. So at five projects cairn matches
+uv-with-bytecode on disk and does not beat it; repeat installs are slower (2.4 s against 0.5 s); cold installs
+are about 1.7 times slower in the one quiet run, because downloads are sequential. Cold timings are too noisy to
+publish as a ranking. The honest pitch is therefore ADR-4 (cross-project features), not install speed or disk.
+At 20 projects (`N=20 bench/run.sh`) shared bytecode does show: cairn 475 MB, `uv sync --compile-bytecode` 1024 MB,
+`uv sync` 347 MB (which compiles nothing at install). Marginal cost per project: cairn about 7 MB, uv with bytecode
+about 43 MB. Open: parallel downloads (D9); runtime `__pycache__` growth in plain uv venvs is not measured.
 
 ## 6. Not decided here
 

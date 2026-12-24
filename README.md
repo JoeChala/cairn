@@ -122,11 +122,80 @@ cairn doctor                      # does the registry match reality?
   `--fix` repairs the registry and re-links broken environments (it runs `init` for them, which also
   heals on its own: files that vanished are linked again, entries the store lost are fetched again).
   The rest is reported. Exits 1 while problems remain.
+- **`cairn projects`** lists every project cairn knows: its folder, how many packages it holds, whether its
+  environment still exists, and when it was last seen. **`cairn who <package> [version]`** shows which projects
+  use a package and at which version (any spelling works: `Flask`, `flask`, `typing_extensions`). Both are
+  offline and read the registry plus each environment's receipt, the same view `gc` uses.
+- **`cairn sweep [ROOT...] [--older-than-days 30] [--remove [--yes]]`** finds Cargo `target/` folders (a `target`
+  next to a `Cargo.toml`) under the folders you name, or the current one. It lists the ones that nothing has touched
+  for 30 days with their size, and does nothing else until you add `--remove`, which asks once (`--yes` skips the
+  question; without a terminal it refuses to ask). It skips a folder while a build runs (Cargo's lock on
+  `.cargo-lock`), never follows symlinks, and deletes only the `target/` folder, never the project. A `target/`
+  is rebuilt on demand, so the cost of removing one is compile time. It needs no store and no registry.
+- **`cairn audit`** checks every package version your projects hold against [osv.dev](https://osv.dev), once per
+  version rather than once per project, then lists the projects each hit affects. It exits 1 if anything has a
+  known advisory, so it can gate CI. **Only the ecosystem, package name and version leave your machine**: no
+  project names or paths. It needs `curl` and the network. The count can run high because OSV lists the same flaw
+  under several ids (a GHSA and a PYSEC entry, for example); follow the `details` link for the first one.
 - **`cairn verify [--baseline]`** re-hashes every store entry against the sha256 hashes recorded when it was
   stored. Every project shares one copy of each file, so one bad write would damage them all; this finds it.
   Entries stored by an older cairn have no hashes: `--baseline` records what they hold now. Exits 1 on damage.
   The hashes sit beside the store, so this catches accidents (bit rot, a tool run as root that edited a file),
   not someone who is out to fool it. `root` ignores the read-only bits that otherwise guard the store.
+
+### In CI
+
+`cairn init --locked` is the CI form of `init`: it installs exactly what `uv.lock` says and **fails** if the lock is
+missing or older than `pyproject.toml`. It never edits `pyproject.toml` or `uv.lock`, never asks a question (a
+conflict is an error even with `--auto`), and exits non-zero on any problem. Cache the data directory between
+jobs and later jobs download nothing they already have:
+
+```yaml
+- uses: actions/cache@v4
+  with:
+    path: ~/.local/share/cairn          # or set CAIRN_HOME to a path you choose
+    key: cairn-${{ hashFiles('uv.lock') }}
+    restore-keys: cairn-
+- run: cairn init --locked
+```
+
+`cairn audit` also exits 1 on a known advisory, so it can be a second step.
+
+### How it compares with plain `uv`
+
+`bench/run.sh` installs the same five projects (requests+flask, requests+django, flask+sqlalchemy, numpy+pandas,
+requests+numpy+matplotlib) with `uv sync` and with `cairn init`, each with its own cold uv cache. Disk counts the
+venvs and every cache, with a hardlinked file counted once. One run, uv 0.13.5, Python 3.12, Linux x86_64:
+
+| tool | first project (cold) | other projects | all 5 again, venvs deleted | disk (venvs + caches) |
+|---|---|---|---|---|
+| uv sync | 1.6s | 114.1s | 0.5s | 272 MB |
+| uv sync + bytecode | 35.0s | 111.4s | 3.7s | 382 MB |
+| cairn init | 54.8s | 1257.2s | 2.4s | 370 MB |
+
+How to read it, honestly:
+- **The cold columns are mostly the network and are not a fair speed test.** The same downloads have taken from 12 s
+  to 46 s for `uv sync` and from 20 s to 195 s for `cairn init` on identical input, and one earlier run died on a
+  PyPI timeout. In the quietest of those runs cairn took about 1.7 times as long as uv (20.5 s against 11.9 s for
+  numpy + pandas + matplotlib), because it downloads one package at a time. Parallel downloads are on the backlog.
+- **Cairn is slower than `uv sync` for a repeat install** (2.4 s against 0.5 s for five projects, 3.7 s with
+  bytecode): it links file by file and writes a receipt after every package, where uv clones whole directories.
+- **Disk: a tie at 5 projects, a clear win over compiled venvs at 20.** The same script with `N=20` (the first five
+  projects plus fifteen more built from a pool of ten packages):
+
+  | tool | disk, 5 projects | disk, 20 projects |
+  |---|---|---|
+  | uv sync (no bytecode) | 272 MB | 347 MB |
+  | uv sync --compile-bytecode | 382 MB | 1024 MB |
+  | cairn init (always compiles, shares the `.pyc` files) | 370 MB | 475 MB |
+
+  Each extra project costs cairn about 7 MB, and costs `uv sync --compile-bytecode` about 43 MB, because uv writes
+  a new set of `.pyc` files into every venv. Plain `uv sync` stays smallest because it does not compile anything
+  at install; those files are written into each venv the first time Python imports the packages, which this
+  benchmark does not measure. So the fair reading is: if you want compiled bytecode, cairn holds it once.
+  Before cairn installed with `--no-cache` it took 617 MB for five projects, because uv kept a second copy of
+  every wheel.
+- What cairn adds is not install speed: shared bytecode, project-aware `gc`, receipts and `verify`.
 
 ### Conflicts
 
