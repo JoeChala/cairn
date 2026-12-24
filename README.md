@@ -126,12 +126,16 @@ cairn doctor                      # does the registry match reality?
   environment still exists, and when it was last seen. **`cairn who <package> [version]`** shows which projects
   use a package and at which version (any spelling works: `Flask`, `flask`, `typing_extensions`). Both are
   offline and read the registry plus each environment's receipt, the same view `gc` uses.
-- **`cairn sweep [ROOT...] [--older-than-days 30] [--remove [--yes]]`** finds Cargo `target/` folders (a `target`
-  next to a `Cargo.toml`) under the folders you name, or the current one. It lists the ones that nothing has touched
-  for 30 days with their size, and does nothing else until you add `--remove`, which asks once (`--yes` skips the
-  question; without a terminal it refuses to ask). It skips a folder while a build runs (Cargo's lock on
-  `.cargo-lock`), never follows symlinks, and deletes only the `target/` folder, never the project. A `target/`
-  is rebuilt on demand, so the cost of removing one is compile time. It needs no store and no registry.
+- **`cairn sweep [ROOT...] [--older-than-days 30] [--remove [--yes]]`** finds Cargo `target/` folders (next to a
+  `Cargo.toml`) and `node_modules/` folders (next to a `package.json`) under the folders you name, or the current
+  one. It lists the ones whose project nobody has touched for 30 days, with their size, and does nothing else
+  until you add `--remove`, which asks once (`--yes` skips the question; without a terminal it refuses to ask).
+  "Touched" means the newest change to the folder *or* to any other file in the project, or a git commit, pull or
+  checkout, so a project you edit but have not rebuilt is kept. It skips a folder while a build runs (Cargo's lock
+  on `.cargo-lock`), never follows symlinks, and deletes only that folder, never the project. Removing a
+  `target/` costs compile time; removing `node_modules/` costs an install, which needs the network unless your
+  package manager has a cache. With pnpm the size shown can be larger than what removal frees, because most files
+  are hardlinks into pnpm's own store. It needs no store and no registry.
 - **`cairn audit`** checks every package version your projects hold against [osv.dev](https://osv.dev), once per
   version rather than once per project, then lists the projects each hit affects. It exits 1 if anything has a
   known advisory, so it can gate CI. **Only the ecosystem, package name and version leave your machine**: no

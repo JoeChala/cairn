@@ -148,7 +148,7 @@ enum Command {
     },
     /// List every project cairn knows: where it is, how many packages it holds, when it was last seen.
     Projects,
-    /// Find Cargo `target/` folders that can be rebuilt and have not been used lately.
+    /// Find Cargo `target/` and `node_modules/` folders that can be rebuilt and have not been used lately.
     /// Lists them by default; add --remove to delete the stale ones (asks once).
     Sweep {
         /// Where to look (default: the current folder).
@@ -608,11 +608,11 @@ fn sweep_command(
 
 fn sweep_table(stale: &[cairn_sweep::Candidate], kept: &[cairn_sweep::Candidate], now: SystemTime) -> String {
     if stale.is_empty() && kept.is_empty() {
-        return "no Cargo target folders found\n".into();
+        return "no build folders found (Cargo target, node_modules)\n".into();
     }
     let mut out = String::new();
     if !stale.is_empty() {
-        out.push_str(&format!("{:>9}  {:<10}  FOLDER\n", "SIZE", "LAST BUILD"));
+        out.push_str(&format!("{:>9}  {:<10}  FOLDER\n", "SIZE", "LAST USED"));
         for c in stale {
             out.push_str(&format!(
                 "{:>9}  {:<10}  {}\n",
@@ -1148,7 +1148,10 @@ mod tests {
             "{t}"
         );
         assert!(t.contains("add --remove"), "{t}");
-        assert_eq!(sweep_table(&[], &[], now), "no Cargo target folders found\n");
+        assert_eq!(
+            sweep_table(&[], &[], now),
+            "no build folders found (Cargo target, node_modules)\n"
+        );
     }
 
     #[test]

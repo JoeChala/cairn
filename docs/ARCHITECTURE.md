@@ -374,8 +374,15 @@ real run asks once.
    which is the MSRV), and anything newer than the cutoff. Size counts a hardlinked file once; age is the newest
    file inside. A read-only listing of `~/Desktop/Projects` found 4 stale folders, 1.8 GB, in under a second.
 
-Not done: `node_modules`, a configurable search depth (fixed at 8, marked `shortcut:` in the code), and treating a
-`target/` shared through `CARGO_TARGET_DIR` outside the project (it is not next to a `Cargo.toml`, so it is not found).
+Update: `node_modules` is in (one more row in `KINDS`). It forced a change to how age is measured. The first version
+used the newest file inside the folder, which is wrong for `node_modules` (files keep the dates of the packages they
+came from) and for a project you edit and run daily without rebuilding. Age is now the newest of the folder's files,
+the project's other files (outside the build folders and `.git`, `venv` and similar) and git's `index` and `HEAD`.
+That is more conservative for `target/` too: an edited but unbuilt project is kept.
+
+Not done: a configurable search depth (fixed at 8, marked `shortcut:` in the code); a `target/` shared through
+`CARGO_TARGET_DIR` outside the project (not next to a `Cargo.toml`, so not found); sizes that are right for pnpm
+(hardlinks into pnpm's store are counted once but may free nothing); `.next`, `dist` and other build folders.
 
 ### ADR-7: Prove the value before adding more; and do not build a content-addressed store
 
