@@ -13,6 +13,7 @@
 
 pub mod receipt;
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
@@ -107,6 +108,7 @@ impl Linker for FsLinker {
             files: Vec::new(),
             new_files: Vec::new(),
             new_dirs: Vec::new(),
+            checked_dirs: HashSet::new(),
         };
         for a in &m.actions {
             if let Err(e) = ap.run(a) {
@@ -165,6 +167,9 @@ struct Applier<'a> {
     /// subset we created in this call (what rollback may delete)
     new_files: Vec<PathBuf>,
     new_dirs: Vec<PathBuf>,
+    /// Directories (relative to the env root) already checked or created in this call: a package puts
+    /// thousands of files into a few dozen folders, and re-checking every ancestor per file cost 8 stats a file.
+    checked_dirs: HashSet<PathBuf>,
 }
 
 impl Applier<'_> {
@@ -194,12 +199,18 @@ impl Applier<'_> {
 
     /// Creates missing parent directories, refusing symlinked or non-directory components.
     fn dest(&mut self, to: &Path) -> Result<PathBuf, LinkError> {
+        if to.parent().is_some_and(|p| self.checked_dirs.contains(p)) {
+            return Ok(self.env.join(to));
+        }
         let comps: Vec<Component> = to.components().collect();
         let mut cur = self.env.to_path_buf();
         let mut cur_rel = PathBuf::new();
         for c in &comps[..comps.len() - 1] {
             cur.push(c);
             cur_rel.push(c);
+            if self.checked_dirs.contains(&cur_rel) {
+                continue;
+            }
             match fs::symlink_metadata(&cur) {
                 Ok(md) if md.file_type().is_symlink() => {
                     return Err(LinkError(format!(
@@ -215,6 +226,7 @@ impl Applier<'_> {
                 }
                 Err(e) => return Err(lerr("stat", &cur, e)),
             }
+            self.checked_dirs.insert(cur_rel.clone());
         }
         Ok(self.env.join(to))
     }
@@ -229,6 +241,20 @@ impl Applier<'_> {
     fn link(&mut self, from: &Path, to: &Path) -> Result<(), LinkError> {
         let (src, src_md) = self.source(from)?;
         let dst = self.dest(to)?;
+
+        // Fast path once the mode is known: just try. `link`/`symlink` refuse to overwrite, so an existing
+        // file shows up as AlreadyExists and takes the careful path below. (Copy renames over its target,
+        // so it always checks first.)
+        if let Some(m) = self.mode.filter(|m| *m != LinkMode::Copy) {
+            match create(m, &src, &dst, &src_md) {
+                Ok(()) => {
+                    self.record(to, true);
+                    return Ok(());
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(lerr("link", &dst, e)),
+            }
+        }
 
         if let Ok(existing) = fs::symlink_metadata(&dst) {
             let modes = self.mode.map_or_else(|| self.candidates.to_vec(), |m| vec![m]);
