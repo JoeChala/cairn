@@ -1827,6 +1827,114 @@ fn audit_without_an_advisory_source_says_so_instead_of_reporting_all_clear() {
     assert!(err.to_string().contains("no advisory source"), "{err}");
 }
 
+/// Answers from `reply` and remembers how many times it was asked.
+struct ScriptedAdvisories {
+    asked: Arc<Mutex<usize>>,
+    reply: Result<Vec<String>, String>,
+}
+impl cairn_core::Advisories for ScriptedAdvisories {
+    fn check(&self, packages: &[StoreKey]) -> Result<Vec<(StoreKey, Vec<String>)>, cairn_core::AdvisoryError> {
+        *self.asked.lock().unwrap() += 1;
+        match &self.reply {
+            Ok(ids) => Ok(packages
+                .iter()
+                .filter(|k| k.name.as_str() == "alpha")
+                .map(|k| (k.clone(), ids.clone()))
+                .collect()),
+            Err(e) => Err(cairn_core::AdvisoryError(e.clone())),
+        }
+    }
+}
+
+fn checking() -> Options {
+    Options {
+        malware_check: true,
+        ..Options::default()
+    }
+}
+
+fn rig_with_reply(reply: Result<Vec<String>, String>) -> (Rig, Arc<Mutex<usize>>) {
+    let asked = Arc::new(Mutex::new(0));
+    let a = asked.clone();
+    let rig = Rig::new_with(move |e| e.with_advisories(Box::new(ScriptedAdvisories { asked: a, reply })));
+    (rig, asked)
+}
+
+#[test]
+fn a_package_listed_as_malware_is_refused_before_anything_is_fetched_or_linked() {
+    let (rig, _) = rig_with_reply(Ok(vec!["GHSA-x".into(), "MAL-2026-1".into()]));
+    let dir = rig.project("app");
+    let err = rig
+        .engine
+        .serve(&dir, &["alpha".to_string(), "beta".to_string()], &checking(), &Silent)
+        .unwrap_err();
+    assert!(
+        matches!(&err, EngineError::KnownMalware(h) if h == &["alpha 1.0 (MAL-2026-1)"]),
+        "{err}"
+    );
+    assert!(err.to_string().contains("--no-malware-check"), "{err}");
+    assert!(
+        !dir.join(format!(".venv/{SP}/alpha")).exists() && !dir.join(format!(".venv/{SP}/beta")).exists(),
+        "beta is clean, but the whole install stops"
+    );
+    assert_eq!(
+        rig.engine.list(GcOptions::default().project_ttl).unwrap().len(),
+        0,
+        "nothing in the store"
+    );
+}
+
+#[test]
+fn an_ordinary_vulnerability_does_not_block_an_install() {
+    let (rig, asked) = rig_with_reply(Ok(vec!["GHSA-x".into(), "PYSEC-1".into()]));
+    let dir = rig.project("app");
+    let r = rig
+        .engine
+        .serve(&dir, &["alpha".to_string()], &checking(), &Silent)
+        .unwrap();
+    assert_eq!((r.linked, *asked.lock().unwrap()), (1, 1));
+    assert!(r.notes.is_empty(), "{:?}", r.notes);
+}
+
+#[test]
+fn an_unreachable_advisory_source_installs_and_says_the_check_did_not_happen() {
+    let (rig, _) = rig_with_reply(Err("no route to osv.dev".into()));
+    let dir = rig.project("app");
+    let r = rig
+        .engine
+        .serve(&dir, &["alpha".to_string()], &checking(), &Silent)
+        .unwrap();
+    assert_eq!(r.linked, 1);
+    assert!(
+        r.notes
+            .iter()
+            .any(|n| n.contains("could not check") && n.contains("no route")),
+        "{:?}",
+        r.notes
+    );
+}
+
+#[test]
+fn the_malware_check_is_skipped_when_off_or_offline_and_only_asks_about_new_links() {
+    let (rig, asked) = rig_with_reply(Ok(vec!["MAL-1".into()]));
+    let dir = rig.project("app");
+    rig.engine
+        .serve(&dir, &["alpha".to_string()], &Options::default(), &Silent)
+        .unwrap();
+    assert_eq!(*asked.lock().unwrap(), 0, "off by default in the library");
+
+    let offline = Options {
+        offline: true,
+        ..checking()
+    };
+    rig.engine.init(&dir, &offline, &Silent).unwrap();
+    assert_eq!(*asked.lock().unwrap(), 0, "offline never asks");
+
+    // alpha is already linked here, so a checked run has nothing new to ask about, even though the source says MAL.
+    let r = rig.engine.init(&dir, &checking(), &Silent).unwrap();
+    assert_eq!((r.linked, *asked.lock().unwrap()), (0, 0));
+}
+
 fn walk(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for e in fs::read_dir(dir).unwrap() {

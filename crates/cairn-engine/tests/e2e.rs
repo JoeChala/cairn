@@ -507,3 +507,61 @@ fn commands_that_are_not_entry_points_are_installed_and_run() {
         "this venv's python, not the fetch-time one"
     );
 }
+
+#[test]
+#[ignore = "needs uv and network"]
+fn a_cooldown_resolves_to_an_older_release_and_is_kept_by_a_later_locked_install() {
+    let mut rig = Rig::new();
+    // Ten years: only files uploaded before late 2016 qualify, so the newest `six` (2024) is out.
+    rig.engine = Engine::new(
+        vec![Box::new(PythonEcosystem::with_uv(
+            Uv::from_env().with_cooldown_days(3650),
+        ))],
+        Box::new(FsStore::open(rig.root.join("home/store")).unwrap()),
+        Box::new(FsLinker::default()),
+        Box::new(JsonReceipts),
+        Box::new(SqliteRegistry::open(rig.root.join("home/registry.db")).unwrap()),
+    );
+    let dir = rig.project("old");
+    rig.serve(&dir, &["six"]).unwrap();
+    let lock = fs::read_to_string(dir.join("uv.lock")).unwrap();
+    assert!(lock.contains("exclude-newer-span = \"P3650D\""), "{lock}");
+    assert!(
+        !lock.contains("version = \"1.17.0\""),
+        "the newest six must be held back:\n{lock}"
+    );
+    // CI repeats the same setting; a lock made under a cooldown is not "stale" for it.
+    let locked = Options {
+        locked: true,
+        ..rig.opts()
+    };
+    let r = rig.engine.init(&dir, &locked, &Silent).unwrap();
+    assert_eq!(r.linked, 0, "already up to date");
+}
+
+#[test]
+#[ignore = "needs uv and network"]
+fn a_wheel_is_unpacked_for_inspection_and_a_source_only_package_is_refused_not_built() {
+    let eco = PythonEcosystem::default();
+    let dir = std::env::temp_dir().join(format!("cairn-unpack-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let (name, version) = eco.unpack_wheel("six==1.17.0", None, &dir).unwrap();
+    assert_eq!((name.as_str(), version.as_str()), ("six", "1.17.0"));
+    assert!(dir.join("six.py").is_file());
+
+    let src = std::env::temp_dir().join(format!("cairn-unpack-src-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&src);
+    fs::create_dir_all(&src).unwrap();
+    let err = eco
+        .unpack_wheel("antlr4-python3-runtime==4.9.3", None, &src)
+        .unwrap_err();
+    assert!(err.0.contains("will not build"), "{}", err.0);
+    let left: Vec<_> = fs::read_dir(&src).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert!(
+        left.iter().all(|n| n == ".lock"),
+        "nothing was built or unpacked: {left:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&src);
+}

@@ -51,6 +51,8 @@ pub struct Options {
     pub python: Option<String>,
     pub link_mode: LinkMode,
     pub offline: bool,
+    /// Refuse to install a package the advisory source lists as malware. Needs the network; skipped with `offline`.
+    pub malware_check: bool,
     /// CI mode (`init --locked`): fail if the lock is missing or stale, never edit the manifest or lock, never ask.
     pub locked: bool,
     /// Dependency group for `serve` and `remove` (`--dev` / `--group`); `None` = the main dependencies.
@@ -64,6 +66,7 @@ impl Default for Options {
             python: None,
             link_mode: LinkMode::Hardlink,
             offline: false,
+            malware_check: false,
             locked: false,
             group: None,
         }
@@ -171,6 +174,8 @@ pub enum EngineError {
     Link(LinkError),
     Registry(RegistryError),
     Advisory(AdvisoryError),
+    /// Packages the advisory source lists as malware: `name version (id)`.
+    KnownMalware(Vec<String>),
     Requirements(String),
     Io(String),
 }
@@ -230,6 +235,12 @@ impl fmt::Display for EngineError {
             Self::Link(e) => write!(f, "link: {}", e.0),
             Self::Registry(e) => write!(f, "registry: {}", e.0),
             Self::Advisory(e) => write!(f, "advisories: {}", e.0),
+            Self::KnownMalware(hits) => write!(
+                f,
+                "refusing to install known malware: {}\nnothing was installed; details at https://osv.dev/vulnerability/<id>. \
+                 To install anyway, pass --no-malware-check",
+                hits.join(", ")
+            ),
             Self::Requirements(m) => write!(f, "{m}"),
             Self::Io(m) => write!(f, "{m}"),
         }
@@ -487,6 +498,11 @@ impl Engine {
         // 6. Plan. Validation is what makes the plan executable.
         let installed = receipt.installed();
         let plan = plan(&desired, &installed, &|k| self.store.get(k).is_some()).validate(eco, &desired)?;
+        let check_note = if opts.malware_check && !opts.offline {
+            self.refuse_malware(&plan.steps)?
+        } else {
+            None
+        };
         let mut report = Report {
             project_id: id.clone(),
             env: env.clone(),
@@ -499,6 +515,7 @@ impl Engine {
             modes: Vec::new(),
             notes: eco.notes(dir, &env.0, opts.python.as_deref()),
         };
+        report.notes.extend(check_note);
 
         // Downloads run side by side; the walk below then consumes them in plan order, so a failed download still
         // leaves every earlier package linked, exactly as when they ran one at a time.
@@ -562,6 +579,40 @@ impl Engine {
         run?;
         registered?;
         Ok(report)
+    }
+
+    /// Asks the advisory source about the packages this run would newly link, and refuses if any is listed as
+    /// malware (OSV ids start with `MAL-`; ordinary vulnerabilities do not block an install). Packages already
+    /// in the environment are not asked about again. If the source cannot be reached the install goes ahead and
+    /// the returned note says the check did not happen.
+    fn refuse_malware(&self, steps: &[Step]) -> Result<Option<String>, EngineError> {
+        let new: Vec<StoreKey> = steps
+            .iter()
+            .filter_map(|s| if let Step::Link(k) = s { Some(k.clone()) } else { None })
+            .collect();
+        if new.is_empty() {
+            return Ok(None);
+        }
+        match self.advisories.check(&new) {
+            Ok(found) => {
+                let hits: Vec<String> = found
+                    .iter()
+                    .filter_map(|(k, ids)| {
+                        let id = ids.iter().find(|i| i.starts_with("MAL-"))?;
+                        Some(format!("{} {} ({id})", k.name.as_str(), k.version))
+                    })
+                    .collect();
+                if hits.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(EngineError::KnownMalware(hits))
+                }
+            }
+            Err(e) => Ok(Some(format!(
+                "could not check for known malware ({}); installing anyway",
+                e.0
+            ))),
+        }
     }
 
     /// Runs the downloads on up to `FETCH_JOBS` threads. The result for each package is at its own index.
