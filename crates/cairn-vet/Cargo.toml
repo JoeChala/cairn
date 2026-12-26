@@ -1,0 +1,12 @@
+[package]
+name = "cairn-vet"
+description = "Static inspection of an unpacked Python wheel for cairn: finds code that runs without being called"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
