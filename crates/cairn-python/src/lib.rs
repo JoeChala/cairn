@@ -77,6 +77,56 @@ impl PythonEcosystem {
     }
 }
 
+impl PythonEcosystem {
+    /// Unpacks the wheel for `spec` (`name` or `name==1.2`) into the empty folder `dest`, for inspection. Nothing
+    /// is installed and no package code runs: `--only-binary` means a source-only package is refused rather than
+    /// built, because building runs its code. Returns the name and version that were unpacked.
+    pub fn unpack_wheel(&self, spec: &str, python: Option<&str>, dest: &Path) -> Result<(String, String), EcoError> {
+        self.unpack(spec, python, dest, false)?;
+        let dist = fs::read_dir(dest)
+            .map_err(|e| EcoError(format!("read {}: {e}", dest.display())))?
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .find_map(|n| n.strip_suffix(".dist-info").map(str::to_owned))
+            .ok_or_else(|| EcoError(format!("{spec} unpacked no .dist-info folder")))?;
+        let (name, version) = dist
+            .rsplit_once('-')
+            .ok_or_else(|| EcoError(format!("unexpected folder name {dist}.dist-info")))?;
+        Ok((normalize_name(name).as_str().to_owned(), version.to_owned()))
+    }
+
+    /// Like `unpack_wheel`, but also the wheels of everything `spec` depends on, so an import can run.
+    pub fn unpack_wheels_with_deps(&self, spec: &str, python: Option<&str>, dest: &Path) -> Result<(), EcoError> {
+        self.unpack(spec, python, dest, true)
+    }
+
+    fn unpack(&self, spec: &str, python: Option<&str>, dest: &Path, deps: bool) -> Result<(), EcoError> {
+        let mut args: Vec<std::ffi::OsString> = ["pip", "install", "--only-binary", ":all:", "--no-cache"]
+            .iter()
+            .map(Into::into)
+            .collect();
+        if !deps {
+            args.push("--no-deps".into());
+        }
+        args.extend(["--link-mode".into(), "copy".into(), "--target".into(), dest.into()]);
+        if let Some(p) = python {
+            args.extend(["--python".into(), p.into()]);
+        }
+        args.extend(self.fetcher.uv.cooldown_args());
+        args.push(spec.into());
+        self.fetcher.uv.run(args, dest).map_err(|e| {
+            let m = e.message();
+            if m.contains("binary") || m.contains("wheel") {
+                EcoError(format!(
+                    "{spec} has no wheel for this machine, and cairn will not build a package just to look at it:\n{m}"
+                ))
+            } else {
+                EcoError(m)
+            }
+        })?;
+        Ok(())
+    }
+}
+
 impl Ecosystem for PythonEcosystem {
     fn id(&self) -> EcosystemId {
         ecosystem_id()

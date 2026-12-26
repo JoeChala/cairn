@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use cairn_engine::{Engine, EngineError, FileAuditLog};
 use cairn_link::{receipt::JsonReceipts, FsLinker};
 use cairn_osv::OsvAdvisories;
-use cairn_python::PythonEcosystem;
+use cairn_python::{PythonEcosystem, Uv};
 use cairn_registry::SqliteRegistry;
 use cairn_store::FsStore;
 
@@ -38,10 +38,12 @@ impl Paths {
 }
 
 /// The real thing: filesystem store, hardlink-first linker, JSON receipts, SQLite registry, Python via uv.
-pub fn open_default(paths: &Paths) -> Result<Engine, EngineError> {
+pub fn open_default(paths: &Paths, cooldown_days: u32) -> Result<Engine, EngineError> {
     fs::create_dir_all(&paths.home).map_err(|e| EngineError::Io(format!("create {}: {e}", paths.home.display())))?;
     Ok(Engine::new(
-        vec![Box::new(PythonEcosystem::default())],
+        vec![Box::new(PythonEcosystem::with_uv(
+            Uv::from_env().with_cooldown_days(cooldown_days),
+        ))],
         Box::new(FsStore::open(paths.store_dir())?),
         Box::new(FsLinker::default()),
         Box::new(JsonReceipts),
@@ -69,7 +71,7 @@ mod tests {
     fn open_default_creates_the_home() {
         let dir = std::env::temp_dir().join(format!("cairn-wiring-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        open_default(&Paths { home: dir.join("home") }).unwrap();
+        open_default(&Paths { home: dir.join("home") }, 0).unwrap();
         assert!(dir.join("home/store").is_dir());
         assert!(dir.join("home/registry.db").is_file());
         let _ = fs::remove_dir_all(&dir);

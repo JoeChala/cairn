@@ -54,6 +54,7 @@ impl UvResolver {
         if offline {
             args.push(os("--offline"));
         }
+        args.extend(self.uv.cooldown_args());
         match self.uv.run(args, dir) {
             Ok(_) => Accepts::Yes,
             Err(crate::uv::UvFailure::Failed { stderr, .. }) if stderr.to_lowercase().contains("no solution found") => {
@@ -83,6 +84,7 @@ impl Resolver for UvResolver {
         if offline {
             lock_args.push(os("--offline"));
         }
+        lock_args.extend(self.uv.cooldown_args());
         self.uv.run(lock_args, &dir).map_err(|e| e.into_resolve_error())?;
 
         let tmp = tempfile::tempdir().map_err(|e| ResolveError::Tool(format!("create temp dir: {e}")))?;
@@ -278,6 +280,7 @@ impl UvEditor {
         if opts.offline {
             args.push(os("--offline"));
         }
+        args.extend(self.uv.cooldown_args());
         args.extend(tail);
         self.uv.run(args, &dir).map_err(|e| e.into_resolve_error())?;
         Ok(())

@@ -18,6 +18,7 @@ use cairn_engine::{
     change_spec, AdoptEntry, AdoptOptions, AdoptOutcome, AuditReport, AutoDecider, DoctorReport, EntryInfo, Event,
     FindingKind, GcOptions, GcReport, Options, PackageUse, ProjectInfo, Report, Reporter, UnifyReport, VerifyReport,
 };
+use cairn_python::PythonEcosystem;
 use clap::{Parser, Subcommand, ValueEnum};
 
 mod wiring;
@@ -44,6 +45,16 @@ struct Cli {
     /// Do not use the network; rely on what is already cached.
     #[arg(long, global = true)]
     offline: bool,
+
+    /// Only resolve to package files uploaded at least this many days ago (0 = off). Most malicious versions
+    /// are removed within hours, so waiting a few days avoids them. Default: $CAIRN_COOLDOWN_DAYS, else 0. Use the
+    /// same value everywhere a project is locked, because uv records it in uv.lock.
+    #[arg(long, global = true, value_name = "DAYS")]
+    cooldown_days: Option<u32>,
+
+    /// Do not ask osv.dev whether a package about to be installed is known malware.
+    #[arg(long, global = true)]
+    no_malware_check: bool,
 
     /// When the requirements conflict and cairn can suggest a fix, apply the first suggestion
     /// without asking. Without this, cairn asks on a terminal and otherwise just reports the conflict.
@@ -148,6 +159,22 @@ enum Command {
     },
     /// List every project cairn knows: where it is, how many packages it holds, when it was last seen.
     Projects,
+    /// Look inside a package before installing it: unpack its wheel into a scratch folder and read the files, without
+    /// installing or running anything. Finds code that runs on its own (`.pth` files), decode-then-exec, hard-coded
+    /// webhooks, credential paths, and, with --against, what a new version adds. A clean result is not a
+    /// guarantee. Exits 1 when something looks like malware.
+    Vet {
+        /// `name` or `name==version`.
+        spec: String,
+        /// Compare with this older version of the same package.
+        #[arg(long, value_name = "VERSION")]
+        against: Option<String>,
+        /// Also import the package inside a sandbox (no network, a fake home with decoy credentials) and report
+        /// what it tried to do. Needs bubblewrap and strace. Runs the package's import code, so only the sandbox
+        /// stands between it and your machine.
+        #[arg(long)]
+        run: bool,
+    },
     /// Find Cargo `target/` and `node_modules/` folders that can be rebuilt and have not been used lately.
     /// Lists them by default; add --remove to delete the stale ones (asks once).
     Sweep {
@@ -397,6 +424,18 @@ fn mode_name(m: LinkMode) -> &'static str {
     }
 }
 
+/// `--cooldown-days`, else `$CAIRN_COOLDOWN_DAYS`, else 0 (off). A bad environment value is an error, not "off".
+fn cooldown_days(flag: Option<u32>) -> Result<u32, String> {
+    match (flag, std::env::var("CAIRN_COOLDOWN_DAYS")) {
+        (Some(n), _) => Ok(n),
+        (None, Ok(v)) => v
+            .trim()
+            .parse()
+            .map_err(|_| format!("CAIRN_COOLDOWN_DAYS must be a whole number of days, not {v:?}")),
+        (None, Err(_)) => Ok(0),
+    }
+}
+
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let dir = cli.directory.unwrap_or_else(|| PathBuf::from("."));
     let requested: LinkMode = cli.link_mode.into();
@@ -405,11 +444,18 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         python: cli.python,
         link_mode: requested,
         offline: cli.offline,
+        malware_check: !cli.no_malware_check,
         locked: matches!(cli.command, Command::Init { locked: true }),
         group: None,
     };
     if let Command::Run { command } = &cli.command {
         return run_command(&dir, command); // needs no store or registry
+    }
+    if let Command::Vet { spec, against, run } = &cli.command {
+        let uv = cairn_python::Uv::from_env().with_cooldown_days(cooldown_days(cli.cooldown_days)?);
+        let eco = PythonEcosystem::with_uv(uv);
+        // needs no store or registry
+        return vet_command(&eco, spec, against.as_deref(), opts.python.as_deref(), *run);
     }
     if let Command::Sweep {
         roots,
@@ -421,7 +467,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         return sweep_command(roots, *older_than_days, *remove, *yes); // needs no store or registry
     }
     let printer = Printer::new();
-    let engine = wiring::open_default(&wiring::Paths::from_env()?)?;
+    let engine = wiring::open_default(&wiring::Paths::from_env()?, cooldown_days(cli.cooldown_days)?)?;
     let engine = if opts.locked {
         engine // the default decider aborts: CI never asks and never edits
     } else if cli.auto {
@@ -510,7 +556,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             print!("{}", projects_table(&engine.projects()?, SystemTime::now()));
             return Ok(());
         }
-        Command::Sweep { .. } => unreachable!("handled before the engine is opened"),
+        Command::Sweep { .. } | Command::Vet { .. } => unreachable!("handled before the engine is opened"),
         Command::Audit => {
             let r = engine.audit()?;
             print!("{}", audit_summary(&r));
@@ -580,6 +626,145 @@ fn projects_table(rows: &[ProjectInfo], now: SystemTime) -> String {
         rows.len(),
         if rows.len() == 1 { "" } else { "s" }
     ));
+    out
+}
+
+fn vet_command(
+    eco: &PythonEcosystem,
+    spec: &str,
+    against: Option<&str>,
+    python: Option<&str>,
+    run: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Unpacked files are untrusted: they only ever live in temporary folders that are deleted at the end.
+    // A sandbox run needs the interpreter the wheels were chosen for, so it is resolved first.
+    let interpreter = if run {
+        cairn_vet::sandbox::preflight()?;
+        Some(cairn_vet::sandbox::find_python(python).ok_or("no python3 found to run the package with (try --python)")?)
+    } else {
+        None
+    };
+    let python = interpreter.as_deref().and_then(|p| p.to_str()).or(python);
+    let unpack =
+        |spec: &str| -> Result<(String, String, cairn_vet::Inspection, tempfile::TempDir), Box<dyn std::error::Error>> {
+            let dir = tempfile::tempdir()?;
+            let (name, version) = eco.unpack_wheel(spec, python, dir.path()).map_err(|e| e.0)?;
+            Ok((name, version, cairn_vet::inspect(dir.path())?, dir))
+        };
+    let (name, version, now, dir) = unpack(spec)?;
+    let old = match against {
+        Some(v) => Some(unpack(&format!("{name}=={v}"))?),
+        None => None,
+    };
+    let diff = old.as_ref().map(|(_, v, i, _)| (v.as_str(), cairn_vet::diff(i, &now)));
+    let mut sandbox = None;
+    if let Some(py) = &interpreter {
+        let full = tempfile::tempdir()?;
+        eco.unpack_wheels_with_deps(&format!("{name}=={version}"), python, full.path())
+            .map_err(|e| e.0)?;
+        let dist_info = std::fs::read_dir(dir.path())?
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .find(|n| n.ends_with(".dist-info"))
+            .unwrap_or_default();
+        let modules = cairn_vet::sandbox::top_level_modules(dir.path(), &dist_info);
+        let scratch = tempfile::tempdir()?;
+        sandbox = Some(cairn_vet::sandbox::run(&cairn_vet::sandbox::Run {
+            python: py,
+            package_dir: full.path(),
+            modules: &modules,
+            scratch: scratch.path(),
+        })?);
+    }
+    print!("{}", vet_summary(&name, &version, &now, diff, sandbox.as_ref()));
+    let high = now.count(cairn_vet::Severity::High)
+        + sandbox
+            .iter()
+            .flat_map(|o| &o.findings)
+            .filter(|f| f.severity == cairn_vet::Severity::High)
+            .count();
+    match high {
+        0 => Ok(()),
+        n => Err(format!("{n} finding(s) that look like malware").into()),
+    }
+}
+
+fn vet_summary(
+    name: &str,
+    version: &str,
+    now: &cairn_vet::Inspection,
+    diff: Option<(&str, cairn_vet::Diff)>,
+    sandbox: Option<&cairn_vet::sandbox::Outcome>,
+) -> String {
+    use cairn_vet::Severity;
+    let mut out = format!("{name} {version}: {} files read, nothing run\n", now.files);
+    for f in &now.findings {
+        let tag = match f.severity {
+            Severity::High => "HIGH  ",
+            Severity::Review => "REVIEW",
+            Severity::Info => "info  ",
+        };
+        let file = if f.file.is_empty() {
+            String::new()
+        } else {
+            format!("{}: ", f.file)
+        };
+        out.push_str(&format!("  {tag} {:<14} {file}{}\n", f.rule, f.detail));
+    }
+    if let Some((old, d)) = diff {
+        out.push_str(&format!("compared with {old}:\n"));
+        let list = |label: &str, items: &[String], out: &mut String| {
+            if !items.is_empty() {
+                out.push_str(&format!("  {label}: {}\n", items.join(", ")));
+            }
+        };
+        list("new dependencies", &d.new_requires, &mut out);
+        list("dropped dependencies", &d.dropped_requires, &mut out);
+        list("new commands", &d.new_scripts, &mut out);
+        let files: Vec<String> = d
+            .new_findings
+            .iter()
+            .map(|f| format!("{} ({})", f.file, f.rule))
+            .collect();
+        list("new findings in", &files, &mut out);
+        if d.new_requires.is_empty() && d.dropped_requires.is_empty() && d.new_scripts.is_empty() && files.is_empty() {
+            out.push_str("  nothing added or removed that these checks look at\n");
+        }
+    }
+    let mut extra = (0, 0);
+    if let Some(o) = sandbox {
+        out.push_str("imported in a sandbox (no network, fake home with decoy credentials, 30 s limit):\n");
+        for f in &o.findings {
+            let tag = if f.severity == Severity::High {
+                "HIGH  "
+            } else {
+                "REVIEW"
+            };
+            out.push_str(&format!("  {tag} {:<15} {}\n", f.rule, f.detail));
+        }
+        if o.findings.is_empty() {
+            out.push_str(&format!("  nothing unusual in {} traced calls\n", o.lines_traced));
+        }
+        if !o.import_failures.is_empty() {
+            out.push_str(&format!(
+                "  did not import: {} (so what they do at import was not seen)\n",
+                o.import_failures.join("; ")
+            ));
+        }
+        let count = |s| o.findings.iter().filter(|f| f.severity == s).count();
+        extra = (count(Severity::High), count(Severity::Review));
+    }
+    let (high, review) = (
+        now.count(Severity::High) + extra.0,
+        now.count(Severity::Review) + extra.1,
+    );
+    out.push_str(&match (high, review) {
+        (0, 0) => {
+            "no findings. Code that waits, checks where it runs, only acts when called, or arrives in a later version \
+             is not visible to this, so it does not mean the package is safe.\n"
+                .to_string()
+        }
+        _ => format!("{high} high, {review} to review. Read the files named above before installing.\n"),
+    });
     out
 }
 
@@ -683,10 +868,18 @@ fn sweep_table(stale: &[cairn_sweep::Candidate], kept: &[cairn_sweep::Candidate]
 fn audit_summary(r: &AuditReport) -> String {
     let mut out = String::new();
     for e in &r.vulnerable {
-        let shown: Vec<&str> = e.advisories.iter().take(4).map(String::as_str).collect();
+        // Malware first, so it is not buried under ordinary advisories.
+        let mut ids: Vec<&str> = e.advisories.iter().map(String::as_str).collect();
+        ids.sort_by_key(|i| !i.starts_with("MAL-"));
+        let shown: Vec<&str> = ids.iter().copied().take(4).collect();
         let more = e.advisories.len().saturating_sub(shown.len());
+        let flag = if ids[0].starts_with("MAL-") {
+            "KNOWN MALWARE "
+        } else {
+            ""
+        };
         out.push_str(&format!(
-            "{} {}: {} advisor{}: {}{}\n",
+            "{flag}{} {}: {} advisor{}: {}{}\n",
             e.key.name.as_str(),
             e.key.version,
             e.advisories.len(),
@@ -698,10 +891,7 @@ fn audit_summary(r: &AuditReport) -> String {
                 String::new()
             }
         ));
-        out.push_str(&format!(
-            "    details: https://osv.dev/vulnerability/{}\n",
-            e.advisories[0]
-        ));
+        out.push_str(&format!("    details: https://osv.dev/vulnerability/{}\n", ids[0]));
         for (p, live) in &e.projects {
             let note = if *live { "" } else { "  (env gone)" };
             out.push_str(&format!("    used by {}{note}\n", p.project_dir.display()));
@@ -1173,6 +1363,63 @@ mod tests {
             "{t}"
         );
         assert!(projects_table(&[], SystemTime::now()).starts_with("no projects"));
+    }
+
+    #[test]
+    fn the_vet_summary_lists_findings_worst_first_and_never_says_safe() {
+        use cairn_vet::{Diff, Finding, Inspection, Severity};
+        let f = |severity, rule, file: &str| Finding {
+            severity,
+            rule,
+            file: file.into(),
+            detail: "why".into(),
+        };
+        let bad = Inspection {
+            files: 3,
+            findings: vec![
+                f(Severity::High, "pth-code", "x.pth"),
+                f(Severity::Review, "secret-paths", "a.py"),
+            ],
+            ..Inspection::default()
+        };
+        let d = Diff {
+            new_requires: vec!["proc-macro1".into()],
+            ..Diff::default()
+        };
+        let s = vet_summary("pkg", "2.0", &bad, Some(("1.0", d)), None);
+        assert!(s.contains("HIGH   pth-code") && s.contains("x.pth: why"), "{s}");
+        assert!(
+            s.contains("compared with 1.0:") && s.contains("new dependencies: proc-macro1"),
+            "{s}"
+        );
+        assert!(
+            s.ends_with("1 high, 1 to review. Read the files named above before installing.\n"),
+            "{s}"
+        );
+        let clean = vet_summary("pkg", "1.0", &Inspection::default(), None, None);
+        assert!(
+            clean.contains("does not mean the package is safe") && !clean.contains("HIGH"),
+            "{clean}"
+        );
+    }
+
+    #[test]
+    fn the_audit_summary_puts_known_malware_first_and_flags_it() {
+        let r = AuditReport {
+            checked: 1,
+            projects: 1,
+            vulnerable: vec![cairn_engine::AuditEntry {
+                key: key("evil"),
+                advisories: vec!["GHSA-1".into(), "MAL-2026-9".into()],
+                projects: vec![(project("/work/a", 0), true)],
+            }],
+        };
+        let s = audit_summary(&r);
+        assert!(
+            s.starts_with("KNOWN MALWARE evil 1.0: 2 advisories: MAL-2026-9, GHSA-1"),
+            "{s}"
+        );
+        assert!(s.contains("osv.dev/vulnerability/MAL-2026-9"), "{s}");
     }
 
     #[test]

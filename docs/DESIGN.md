@@ -198,6 +198,15 @@ an export line looks. Only `env_dir`, `is_environment` and `manifest_name` are r
   than the TTL: its registry path no longer exists, so it counts as gone, and unlike hardlinks symlinks
   leave no link count to protect the packages. Hardlink and copy modes are unaffected. Fixing it needs
   the link mode stored per project in the registry; run `cairn init` in a moved project to refresh it.
+- The malware check matches the exact version OSV lists, so a new version of a known-bad name is not caught
+  until it is reported. It runs after `uv` resolved, and a source-only package may run its build step while uv reads
+  its metadata. A cooldown (`--cooldown-days`) and the check reduce exposure; neither proves a package safe.
+- `vet` reads files with fixed rules (no rule language, no scoring) and only for Python wheels. It does not
+  inspect source distributions or compiled code. `vet --run` only imports the package: code that waits, checks its
+  environment, or acts when a function is called is not seen, and a hostname lookup is reported without the name
+  because the sandbox has no network. The sandbox has no seccomp filter (io_uring is untraced), no memory
+  limit, and shares the host kernel. Its precision was checked by hand on 20 popular packages, not measured against a malware corpus, so its
+  detection rate is unknown.
 - `doctor` cannot discover environments the registry never recorded; there is no filesystem-wide scan.
 - Only plain requirements files import; see above for what is rejected.
 

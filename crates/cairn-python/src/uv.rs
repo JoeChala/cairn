@@ -14,6 +14,8 @@ use crate::normalize_name;
 #[derive(Clone, Debug)]
 pub struct Uv {
     bin: PathBuf,
+    /// Only resolve to files uploaded at least this many days ago (0 = no limit).
+    cooldown_days: u32,
 }
 
 #[derive(Debug)]
@@ -31,7 +33,25 @@ impl Default for Uv {
 
 impl Uv {
     pub fn new(bin: impl Into<PathBuf>) -> Self {
-        Self { bin: bin.into() }
+        Self {
+            bin: bin.into(),
+            cooldown_days: 0,
+        }
+    }
+
+    pub fn with_cooldown_days(mut self, days: u32) -> Self {
+        self.cooldown_days = days;
+        self
+    }
+
+    /// Arguments for every uv command that writes or checks `uv.lock`. They must be the same everywhere: uv
+    /// stores the setting in the lock and treats a different one as a stale lock. A `UV_EXCLUDE_NEWER` the
+    /// user set themselves wins.
+    pub(crate) fn cooldown_args(&self) -> Vec<std::ffi::OsString> {
+        if self.cooldown_days == 0 || std::env::var_os("UV_EXCLUDE_NEWER").is_some() {
+            return Vec::new();
+        }
+        vec!["--exclude-newer".into(), format!("{} days", self.cooldown_days).into()]
     }
 
     /// `$CAIRN_UV` if set, otherwise `uv` from `PATH`.

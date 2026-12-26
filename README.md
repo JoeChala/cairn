@@ -151,6 +151,39 @@ cairn doctor                      # does the registry match reality?
   question that cannot be answered (no network, a broken project) counts as "no" and is reported. The resolution
   is universal, so a version that does not fit every Python the project allows is "no" even if it would work on
   yours.
+- **Before it installs, cairn asks osv.dev about every package it is about to link** and refuses the whole install
+  if one is listed as malware (an OSV `MAL-` record). Only name and version are sent, only for packages new to that
+  environment, and never with `--offline`. If osv.dev cannot be reached the install goes ahead and says the check
+  did not happen. Pass `--no-malware-check` to skip it. Ordinary vulnerabilities never block an install; `audit`
+  reports those. The check runs after `uv` has resolved, and for a source-only package uv may run its build step to
+  read metadata, so this gate is not a defence against a package that is not yet in the feed.
+- **`cairn vet <package>[==version] [--against <older version>]`** looks inside a package before you install it. It
+  unpacks the wheel into a scratch folder, reads the files, and deletes the folder; nothing is installed or run. It
+  reports code that runs on its own (a `.pth` file that imports, which runs at every Python start), data decoded and
+  then run, hard-coded webhook addresses, and files that mention several credential paths. With `--against` it
+  also lists dependencies and commands the new version adds, which is how a hijacked release usually differs. It
+  exits 1 only for findings that look like malware ("high"); "review" findings are things legitimate packages also
+  do (setuptools has a `.pth`, `botocore` reads every environment variable for proxy settings). A package with no
+  wheel for your machine is refused, because building it would run its code. In a trial on 20 popular packages it
+  gave no "high" findings. A clean result is never a guarantee: code that waits, checks where it runs, or arrives
+  in a later version is not visible to a file scan.
+
+  **`cairn vet --run`** also imports the package, and the wheels it depends on, inside a sandbox: `bwrap` with no
+  network, no host processes, an empty environment, and a root made of `/usr`, the package and a fake home that holds
+  decoy credentials (`~/.ssh/id_rsa`, `~/.aws/credentials`, `.npmrc`, `.pypirc`, `.netrc`). `strace` runs outside the
+  sandbox, so the package cannot edit its own record, and cairn reports reads of the decoys, attempts to connect or
+  look up a host, programs it starts, and attempts to write outside `/tmp` (such as `~/.bashrc`). It needs `bwrap` and
+  `strace`, and stops after 30 seconds. On Ubuntu 24.04 and later AppArmor may refuse user namespaces to ordinary
+  programs; cairn then prints an example profile for `bwrap` and changes nothing itself. `--run` does run the
+  package's import code, so the sandbox is all that stands between it and your machine: it shares your kernel, has no
+  seccomp filter yet (so `io_uring` is not traced), and no memory limit. Treat it as a way to watch a package, not as
+  a vault. If the package cannot be imported (a missing optional dependency, for example), cairn says so, because
+  what it does at import was then not seen.
+- **`--cooldown-days N`** (or `CAIRN_COOLDOWN_DAYS`) resolves only to files uploaded at least N days ago, through uv's
+  `--exclude-newer`. Most malicious versions are pulled within hours, so 3 to 7 days avoids most of them. It is off by
+  default, because uv records the setting in `uv.lock` and treats a different value as a stale lock: turning it on
+  re-locks every project once, and `init --locked` in CI needs the same value as the machine that made the lock. A
+  `UV_EXCLUDE_NEWER` you set yourself wins. To take one urgent fix, rerun with `--cooldown-days 0`.
 - **`cairn audit`** checks every package version your projects hold against [osv.dev](https://osv.dev), once per
   version rather than once per project, then lists the projects each hit affects. It exits 1 if anything has a
   known advisory, so it can gate CI. **Only the ecosystem, package name and version leave your machine**: no
@@ -281,6 +314,7 @@ end to end against the real `uv` and PyPI. The second set needs the network, so 
 
 ```bash
 cargo test -p cairn-engine --test e2e -- --ignored
+cargo test -p cairn-vet --test sandbox -- --ignored   # needs bwrap, strace and user namespaces
 ```
 
 ## Roadmap

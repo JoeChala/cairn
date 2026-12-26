@@ -19,6 +19,8 @@ cairn-registry = { path = "../cairn-registry" }
 cairn-python = { path = "../cairn-python" }
 cairn-osv = { path = "../cairn-osv" }
 cairn-sweep = { path = "../cairn-sweep" }
+cairn-vet = { path = "../cairn-vet" }
+tempfile = "3"
 clap = { version = "4", features = ["derive"] }
 
 [lints]
