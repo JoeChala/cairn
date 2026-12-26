@@ -50,12 +50,50 @@ pub fn open_default(paths: &Paths, cooldown_days: u32) -> Result<Engine, EngineE
         Box::new(SqliteRegistry::open(paths.registry_path())?),
     )
     .with_audit(Box::new(FileAuditLog::new(paths.audit_path())))
-    .with_advisories(Box::new(OsvAdvisories::default())))
+    .with_advisories(Box::new(OsvAdvisories::default()))
+    .with_inspector(Box::new(StaticInspector)))
+}
+
+/// `cairn-vet`'s file rules as the engine's pre-link check: only the findings that look like malware stop an install.
+struct StaticInspector;
+
+impl cairn_core::Inspector for StaticInspector {
+    fn inspect(&self, root: &std::path::Path) -> Vec<String> {
+        match cairn_vet::inspect(root) {
+            Ok(found) => found
+                .findings
+                .into_iter()
+                .filter(|f| f.severity == cairn_vet::Severity::High)
+                .map(|f| format!("{}: {} ({})", f.file, f.detail, f.rule))
+                .collect(),
+            // A package that cannot be read cannot be vouched for.
+            Err(e) => vec![format!("its files could not be read ({e})")],
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_static_inspector_stops_a_payload_in_a_pth_file_and_passes_a_plain_package() {
+        use cairn_core::Inspector;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("plain.py"), "x = 1\n").unwrap();
+        assert!(StaticInspector.inspect(dir.path()).is_empty());
+
+        fs::write(
+            dir.path().join("evil.pth"),
+            "import os; exec(__import__('base64').b64decode('cHJpbnQoMSk='))\n",
+        )
+        .unwrap();
+        let hits = StaticInspector.inspect(dir.path());
+        assert!(
+            !hits.is_empty() && hits.iter().all(|h| h.starts_with("evil.pth")),
+            "{hits:?}"
+        );
+    }
 
     #[test]
     fn paths_lay_out_under_the_home() {

@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 use crate::{Finding, Severity};
 
 /// Where the fake home appears inside the sandbox.
+/// Address-space cap for the whole sandbox (8 GiB). Generous on purpose: numpy and friends reserve far more address
+/// space than they use, and a cap that breaks them would teach people to ignore the report.
+const MEMORY_LIMIT_KIB: u64 = 8 * 1024 * 1024;
 const HOME: &str = "/home/user";
 /// Decoy credential files, relative to the fake home.
 const DECOYS: &[&str] = &[
@@ -151,19 +154,25 @@ pub fn run(r: &Run) -> Result<Outcome, String> {
     let (trace, errors) = (r.scratch.join("trace.txt"), r.scratch.join("stderr.txt"));
 
     // The filter reaches bwrap as file descriptor 3. Rust cannot hand a child an extra descriptor without `unsafe`,
-    // so a tiny `sh` opens it and executes strace; the arguments pass as arguments, never as shell text.
+    // so a tiny `sh` opens it and executes strace; the arguments pass as arguments, never as shell text. The same
+    // shell caps the address space of everything below it, so a package cannot eat the machine's memory.
     let filter = crate::seccomp::filter();
-    let mut cmd = if filter.is_some() {
-        let path = r.scratch.join("seccomp.bpf");
-        fs::write(&path, filter.as_deref().unwrap_or_default()).map_err(|e| io("write seccomp filter", e))?;
-        let mut c = Command::new("sh");
-        c.args(["-c", "exec 3<\"$1\"; shift; exec \"$@\"", "sh"])
-            .arg(path)
-            .arg("strace");
-        c
+    let filter_path = r.scratch.join("seccomp.bpf");
+    if let Some(bytes) = &filter {
+        fs::write(&filter_path, bytes).map_err(|e| io("write seccomp filter", e))?;
+    }
+    let mut cmd = Command::new("sh");
+    cmd.args([
+        "-c",
+        &format!("ulimit -v {MEMORY_LIMIT_KIB} 2>/dev/null; [ -z \"$1\" ] || exec 3<\"$1\"; shift; exec \"$@\""),
+        "sh",
+    ])
+    .arg(if filter.is_some() {
+        filter_path.as_os_str()
     } else {
-        Command::new("strace")
-    };
+        "".as_ref()
+    })
+    .arg("strace");
     let calls = format!(
         "trace=openat,open,execve,connect,sendto,sendmsg,{}",
         crate::seccomp::denied_names().collect::<Vec<_>>().join(",")

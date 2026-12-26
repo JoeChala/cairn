@@ -98,26 +98,6 @@ impl SqliteRegistry {
             .map_err(|e| db_err("touch project", e))?;
         require_known(n, id)
     }
-
-    /// Reverse lookup: which projects use this store entry? (`cairn ls`, diagnostics.)
-    pub fn projects_using(&self, key: &StoreKey) -> Result<Vec<ProjectId>, RegistryError> {
-        let conn = self.conn();
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT project_id FROM env_entries
-                 WHERE eco = ?1 AND name = ?2 AND version = ?3 AND variant = ?4
-                 ORDER BY project_id",
-            )
-            .map_err(|e| db_err("prepare reverse lookup", e))?;
-        let rows = stmt
-            .query_map(
-                params![key.eco.as_str(), key.name.as_str(), key.version, key.variant.0],
-                |r| r.get::<_, String>(0),
-            )
-            .map_err(|e| db_err("reverse lookup", e))?;
-        rows.map(|r| r.map(ProjectId).map_err(|e| db_err("read reverse lookup", e)))
-            .collect()
-    }
 }
 
 impl Registry for SqliteRegistry {

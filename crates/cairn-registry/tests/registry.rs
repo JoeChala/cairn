@@ -151,23 +151,6 @@ fn keys_roundtrip_every_field_and_distinguish_versions_and_variants() {
 }
 
 #[test]
-fn shared_packages_are_found_by_reverse_lookup() {
-    let r = SqliteRegistry::open_in_memory().unwrap();
-    for id in ["a", "b", "c"] {
-        r.upsert_project(&project(id, &format!("/work/{id}"), secs_ago(DAY)))
-            .unwrap();
-    }
-    r.set_env_contents(&pid("a"), &set(&[key("six", "1.0"), key("attrs", "23")]))
-        .unwrap();
-    r.set_env_contents(&pid("b"), &set(&[key("six", "1.0")])).unwrap();
-    r.set_env_contents(&pid("c"), &set(&[key("six", "2.0")])).unwrap();
-
-    assert_eq!(r.projects_using(&key("six", "1.0")).unwrap(), vec![pid("a"), pid("b")]);
-    assert_eq!(r.projects_using(&key("six", "2.0")).unwrap(), vec![pid("c")]);
-    assert!(r.projects_using(&key("six", "9.9")).unwrap().is_empty());
-}
-
-#[test]
 fn forget_cascades_and_is_idempotent() {
     let r = SqliteRegistry::open_in_memory().unwrap();
     r.upsert_project(&project("a", "/work/a", secs_ago(DAY))).unwrap();
@@ -182,8 +165,8 @@ fn forget_cascades_and_is_idempotent() {
     assert_eq!(r.projects().unwrap().len(), 1);
     assert!(r.referenced_keys(&pid("a")).unwrap().is_empty());
     assert_eq!(
-        r.projects_using(&key("six", "1.0")).unwrap(),
-        vec![pid("b")],
+        r.referenced_keys(&pid("b")).unwrap(),
+        set(&[key("six", "1.0")]),
         "b is unaffected"
     );
 }
@@ -261,7 +244,13 @@ fn concurrent_writers_from_separate_handles_do_not_lose_updates_or_hit_locked_er
 
     let r = SqliteRegistry::open(&*path).unwrap();
     assert_eq!(r.projects().unwrap().len(), 100);
-    assert_eq!(r.projects_using(&key("six", "1.0")).unwrap().len(), 100);
+    for p in r.projects().unwrap() {
+        assert!(
+            r.referenced_keys(&p.id).unwrap().contains(&key("six", "1.0")),
+            "{:?}",
+            p.id
+        );
+    }
 }
 
 // ───────────── end to end with the core GC planner ─────────────

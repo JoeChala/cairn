@@ -45,7 +45,7 @@ impl Engine {
         let _shared = self.store.lock_shared()?;
         let mut out = Vec::new();
         for project in self.registry.projects()? {
-            let Some(eco) = self.ecosystems.iter().find(|e| e.id() == project.eco) else {
+            let Some(eco) = self.eco_of(&project.eco) else {
                 continue;
             };
             let wanted = eco.normalize_name(name);

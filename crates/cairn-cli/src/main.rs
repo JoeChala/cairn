@@ -52,7 +52,7 @@ struct Cli {
     #[arg(long, global = true, value_name = "DAYS")]
     cooldown_days: Option<u32>,
 
-    /// Do not ask osv.dev whether a package about to be installed is known malware.
+    /// Install without the malware checks (osv.dev lookup and the file scan before linking).
     #[arg(long, global = true)]
     no_malware_check: bool,
 
@@ -205,6 +205,11 @@ enum Command {
     Unify {
         /// Only this package.
         package: Option<String>,
+    },
+    /// Move this folder's project to a new place and rebuild its environment there (no downloads).
+    Mv {
+        /// Where the project folder goes. It must not exist yet.
+        to: PathBuf,
     },
     /// Re-hash every store entry against the hashes recorded when it was stored.
     Verify {
@@ -477,6 +482,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     };
     let report = match cli.command {
         Command::Init { .. } => engine.init(&dir, &opts, &printer)?,
+        Command::Mv { to } => engine.mv(&dir, &to, &opts, &printer)?,
         Command::Serve { packages, group } => {
             let opts = Options {
                 group: group.name(),

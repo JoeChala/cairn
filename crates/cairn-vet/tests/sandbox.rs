@@ -120,3 +120,10 @@ fn the_filter_refuses_io_uring_and_ptrace_and_the_attempts_are_recorded() {
         "{blocked:?}"
     );
 }
+
+#[test]
+#[ignore = "needs bwrap, strace and user namespaces"]
+fn a_package_that_grabs_far_too_much_memory_is_stopped() {
+    let out = run_package("hog", &[("hog.py", "block = bytearray(16 << 30)\n")], &["hog"]);
+    assert_eq!(out.import_failures, ["hog MemoryError"], "{:?}", out.import_failures);
+}

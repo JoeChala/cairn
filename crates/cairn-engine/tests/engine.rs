@@ -2076,3 +2076,63 @@ fn locked_mode_never_applies_a_proposal_even_when_the_decider_would() {
         "no edit in CI"
     );
 }
+
+#[test]
+fn mv_moves_the_folder_rebuilds_the_environment_and_forgets_the_old_place() {
+    let rig = Rig::new();
+    let from = rig.project("old");
+    fs::write(from.join("pyproject.toml"), "[project]\nname='x'\n").unwrap();
+    rig.w.set_specs(&["gamma"]);
+    rig.init(&from).unwrap();
+    let to = rig.root.join("projects/new");
+
+    let r = rig.engine.mv(&from, &to, &Options::default(), &Silent).unwrap();
+
+    assert!(!from.exists(), "the old folder is gone");
+    assert_eq!(read(&to, &format!("{SP}/gamma/__init__.py")), "version=1.0");
+    assert!(r.env_created, "the environment is built again at the new place");
+    let projects = rig.engine.projects().unwrap();
+    assert_eq!(projects.len(), 1, "the old record is forgotten: {projects:?}");
+    assert_eq!(projects[0].record.project_dir, to);
+}
+
+#[test]
+fn mv_refuses_to_overwrite_an_existing_folder() {
+    let rig = Rig::new();
+    let from = rig.project("a");
+    fs::write(from.join("pyproject.toml"), "[project]\nname='x'\n").unwrap();
+    rig.init(&from).unwrap();
+    let taken = rig.project("taken");
+    let err = rig.engine.mv(&from, &taken, &Options::default(), &Silent).unwrap_err();
+    assert!(err.to_string().contains("already exists"), "{err}");
+    assert!(from.join("pyproject.toml").exists(), "nothing moved");
+}
+
+struct Flags(&'static str);
+impl cairn_core::Inspector for Flags {
+    fn inspect(&self, _root: &Path) -> Vec<String> {
+        vec![self.0.to_string()]
+    }
+}
+
+#[test]
+fn a_package_the_inspector_flags_is_stored_but_never_linked_unless_the_check_is_off() {
+    let rig = Rig::new_with(|e| e.with_inspector(Box::new(Flags("evil.pth: runs code (pth-code)"))));
+    let dir = rig.project("p");
+    fs::write(dir.join("pyproject.toml"), "[project]\nname='x'\n").unwrap();
+    rig.w.set_specs(&["gamma"]);
+
+    let checked = Options {
+        malware_check: true,
+        ..Options::default()
+    };
+    let err = rig.engine.init(&dir, &checked, &Silent).unwrap_err();
+    assert!(
+        matches!(&err, EngineError::Suspicious(h) if h[0].contains("gamma 1.0: evil.pth")),
+        "{err}"
+    );
+    assert!(!dir.join(SP).join("gamma").exists(), "nothing was linked");
+    assert!(err.to_string().contains("--no-malware-check"), "{err}");
+
+    assert_eq!(rig.init(&dir).unwrap().linked, 1, "with the check off it installs");
+}

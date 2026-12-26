@@ -55,11 +55,13 @@ struct Holder {
 impl Engine {
     /// Reads every live project; `only` limits it to one package (any spelling the ecosystem accepts).
     pub fn unify(&self, only: Option<&str>, offline: bool, rep: &dyn Reporter) -> Result<UnifyReport, EngineError> {
-        let _shared = self.store.lock_shared()?;
+        // The store lock is held only while reading who holds what and how big it is. The questions to the resolver
+        // take about a second each, and `gc` waits for the exclusive lock the whole time this one is held.
+        let shared = self.store.lock_shared()?;
 
         let mut groups: BTreeMap<(EcosystemId, PackageName, Variant), Vec<Holder>> = BTreeMap::new();
         for project in self.registry.projects()? {
-            let Some(eco) = self.ecosystems.iter().find(|e| e.id() == project.eco) else {
+            let Some(eco) = self.eco_of(&project.eco) else {
                 continue;
             };
             if !env_is_live(self.receipts.as_ref(), &project) {
@@ -93,20 +95,28 @@ impl Engine {
             })
             .sum();
 
-        for ((eco_id, name, _), holders) in groups {
-            let Some(eco) = self.ecosystems.iter().find(|e| e.id() == eco_id) else {
+        let prepared: Vec<_> = groups
+            .into_iter()
+            .map(|((eco_id, name, _), holders)| {
+                let universe: Vec<StoreKey> = holders
+                    .iter()
+                    .map(|h| h.key.clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let sizes: Vec<u64> = universe
+                    .iter()
+                    .map(|k| self.store.get(k).map_or(0, |a| tree_size(&a.root)))
+                    .collect();
+                (eco_id, name, holders, universe, sizes)
+            })
+            .collect();
+        drop(shared);
+
+        for (eco_id, name, holders, universe, sizes) in prepared {
+            let Some(eco) = self.eco_of(&eco_id) else {
                 continue;
             };
-            let universe: Vec<StoreKey> = holders
-                .iter()
-                .map(|h| h.key.clone())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            let sizes: Vec<u64> = universe
-                .iter()
-                .map(|k| self.store.get(k).map_or(0, |a| tree_size(&a.root)))
-                .collect();
 
             let mut allowed = Vec::new();
             let mut current = Vec::new();

@@ -93,7 +93,7 @@ impl FsStore {
         fs::create_dir_all(dir).map_err(|e| io_err("create manifest dir", dir, e))?;
         let text: String = hashes.iter().map(|(f, h)| format!("{h}  {f}\n")).collect();
         let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-        fs::write(&tmp, text)
+        write_durably(&tmp, text.as_bytes())
             .and_then(|_| fs::rename(&tmp, &path))
             .map_err(|e| {
                 let _ = fs::remove_file(&tmp);
@@ -169,7 +169,7 @@ impl Store for FsStore {
         // Lock everything below the root first; the root itself must stay writable until the
         // rename because moving a directory to a new parent needs write access to it.
         set_readonly_below(&s.path)?;
-        let hashes = hash_tree(&s.path).map_err(|e| io_err("hash entry", &s.path, e))?;
+        let hashes = hash_tree(&s.path, true).map_err(|e| io_err("hash entry", &s.path, e))?;
         match fs::rename(&s.path, &dest) {
             Ok(()) => {
                 set_mode(&dest, |m| m & !0o222)?;
@@ -254,7 +254,7 @@ impl Store for FsStore {
             .filter_map(|l| l.split_once("  "))
             .map(|(h, f)| (f, h))
             .collect();
-        let actual = hash_tree(&path).map_err(|e| io_err("hash entry", &path, e))?;
+        let actual = hash_tree(&path, false).map_err(|e| io_err("hash entry", &path, e))?;
         let mut changed = Vec::new();
         let mut missing = Vec::new();
         for (file, hash) in &expected {
@@ -282,13 +282,14 @@ impl Store for FsStore {
 
     fn record_baseline(&self, key: &StoreKey, _l: &SharedLock) -> Result<(), StoreError> {
         let path = self.entry_path(key)?;
-        let hashes = hash_tree(&path).map_err(|e| io_err("hash entry", &path, e))?;
+        let hashes = hash_tree(&path, true).map_err(|e| io_err("hash entry", &path, e))?;
         self.write_manifest(key, &hashes)
     }
 }
 
-/// sha256 of every regular file below `dir`, keyed by its path relative to `dir`.
-fn hash_tree(dir: &Path) -> io::Result<BTreeMap<String, String>> {
+/// SHA-256 of every file under `dir`. With `durable`, each file is also flushed to disk while it is open, so
+/// an entry that is renamed into place after a power cut is never a name with empty contents.
+fn hash_tree(dir: &Path, durable: bool) -> io::Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     let mut failure = None;
     walk_files(dir, &mut |p, _| {
@@ -296,7 +297,14 @@ fn hash_tree(dir: &Path) -> io::Result<BTreeMap<String, String>> {
             return;
         }
         let mut hasher = Sha256::new();
-        match File::open(p).and_then(|mut f| io::copy(&mut f, &mut hasher)) {
+        let read = File::open(p).and_then(|mut f| {
+            io::copy(&mut f, &mut hasher)?;
+            if durable {
+                f.sync_all()?;
+            }
+            Ok(())
+        });
+        match read {
             Ok(_) => {
                 let rel = p
                     .strip_prefix(dir)
@@ -309,6 +317,14 @@ fn hash_tree(dir: &Path) -> io::Result<BTreeMap<String, String>> {
         }
     })?;
     failure.map_or(Ok(out), Err)
+}
+
+/// Writes a file and flushes it to disk before returning, so a following `rename` cannot publish empty contents.
+fn write_durably(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut f = File::create(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
 }
 
 /// Deletes a tree even if committed read-only (restores write bits first).

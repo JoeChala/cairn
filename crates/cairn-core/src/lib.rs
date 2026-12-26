@@ -468,6 +468,14 @@ pub trait Advisories: Send + Sync {
     fn check(&self, packages: &[StoreKey]) -> Result<Vec<(StoreKey, Vec<String>)>, AdvisoryError>;
 }
 
+// ───────────── PORT 7: Inspector (static look at a stored package) ─────────────
+/// Reads a package's files without running anything and names what looks like malware. Used before linking, so a
+/// payload in a `.pth` file never gets the chance to run at the next interpreter start.
+pub trait Inspector: Send + Sync {
+    /// One line per serious concern ("file: what"); empty when nothing alarming was found. Not a safety verdict.
+    fn inspect(&self, root: &Path) -> Vec<String>;
+}
+
 // ───────────── Pure planner with typestate ─────────────
 #[derive(Clone, Debug)]
 pub enum Step {

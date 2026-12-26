@@ -18,9 +18,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use cairn_core::{
-    plan, Advisories, AdvisoryError, AuditLog, Decider, EcoError, Ecosystem, EnvOpts, EnvRoot, FetchError, LinkError,
-    LinkMode, Linker, LockedPackage, ManifestRef, ProjectId, ProjectOpts, ProjectRecord, Receipts, Registry,
-    RegistryError, ResolveError, ResolveHints, SharedLock, Step, Store, StoreError, StoreKey,
+    plan, Advisories, AdvisoryError, AuditLog, Decider, EcoError, Ecosystem, EcosystemId, EnvOpts, EnvRoot, FetchError,
+    Inspector, LinkError, LinkMode, Linker, LockedPackage, ManifestRef, ProjectId, ProjectOpts, ProjectRecord,
+    Receipts, Registry, RegistryError, ResolveError, ResolveHints, SharedLock, Step, Store, StoreError, StoreKey,
 };
 
 mod adopt;
@@ -33,6 +33,7 @@ mod audit;
 mod gc;
 mod import;
 pub use audit::{AuditEntry, AuditReport, NoAdvisories};
+mod mv;
 mod projects;
 mod unify;
 pub use projects::{PackageUse, ProjectInfo};
@@ -51,7 +52,8 @@ pub struct Options {
     pub python: Option<String>,
     pub link_mode: LinkMode,
     pub offline: bool,
-    /// Refuse to install a package the advisory source lists as malware. Needs the network; skipped with `offline`.
+    /// Refuse to install a package the advisory source lists as malware (needs the network; skipped with `offline`),
+    /// or whose files trip the static inspector (local, so it also runs offline).
     pub malware_check: bool,
     /// CI mode (`init --locked`): fail if the lock is missing or stale, never edit the manifest or lock, never ask.
     pub locked: bool,
@@ -176,6 +178,8 @@ pub enum EngineError {
     Advisory(AdvisoryError),
     /// Packages the advisory source lists as malware: `name version (id)`.
     KnownMalware(Vec<String>),
+    /// A package whose files look like malware: `name version: file: what`.
+    Suspicious(Vec<String>),
     Requirements(String),
     Io(String),
 }
@@ -241,6 +245,12 @@ impl fmt::Display for EngineError {
                  To install anyway, pass --no-malware-check",
                 hits.join(", ")
             ),
+            Self::Suspicious(hits) => write!(
+                f,
+                "refusing to link a package that looks like malware:\n  {}\nit is in the store but not in your environment; \
+                 `cairn vet <package>` shows the rest. To install anyway, pass --no-malware-check",
+                hits.join("\n  ")
+            ),
             Self::Requirements(m) => write!(f, "{m}"),
             Self::Io(m) => write!(f, "{m}"),
         }
@@ -264,6 +274,7 @@ pub struct Engine {
     decider: Box<dyn Decider>,
     audit: Box<dyn AuditLog>,
     advisories: Box<dyn Advisories>,
+    inspector: Option<Box<dyn Inspector>>,
 }
 
 impl Engine {
@@ -283,7 +294,14 @@ impl Engine {
             decider: Box::new(AbortDecider),
             audit: Box::new(NoAudit),
             advisories: Box::new(NoAdvisories),
+            inspector: None,
         }
+    }
+
+    /// Look at each package's files before linking it (when `Options::malware_check` is on).
+    pub fn with_inspector(mut self, i: Box<dyn Inspector>) -> Self {
+        self.inspector = Some(i);
+        self
     }
 
     pub fn registry(&self) -> &dyn Registry {
@@ -405,6 +423,11 @@ impl Engine {
             group: opts.group.clone(),
         };
         Ok((dir, eco, manifest, popts))
+    }
+
+    /// The registered ecosystem with this id, if any (a registry row can name one this build does not have).
+    pub(crate) fn eco_of(&self, id: &EcosystemId) -> Option<&dyn Ecosystem> {
+        self.ecosystems.iter().find(|e| e.id() == *id).map(|e| e.as_ref())
     }
 
     fn ecosystem_for(&self, dir: &Path, lang: Option<&str>) -> Result<&dyn Ecosystem, EngineError> {
@@ -559,6 +582,16 @@ impl Engine {
                                 key.version
                             )))
                         })?;
+                        if let Some(inspector) = self.inspector.as_deref().filter(|_| opts.malware_check) {
+                            let hits: Vec<String> = inspector
+                                .inspect(&art.root)
+                                .into_iter()
+                                .map(|h| format!("{} {}: {h}", key.name.as_str(), key.version))
+                                .collect();
+                            if !hits.is_empty() {
+                                return Err(EngineError::Suspicious(hits));
+                            }
+                        }
                         let materialization = eco.env().materialize(&env, &art)?;
                         let outcome = self.linker.apply(&art, &env, &materialization, opts.link_mode)?;
                         if !report.modes.contains(&outcome.mode) {

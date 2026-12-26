@@ -15,6 +15,8 @@ flowchart TD
     LINK["cairn-link<br/>hardlink / symlink / copy, receipt"]
     REG["cairn-registry<br/>SQLite project index"]
     PY["cairn-python<br/>venv layout, uv resolver and fetcher"]
+    OSV["cairn-osv<br/>osv.dev advisories"]
+    VET["cairn-vet<br/>file rules, bwrap sandbox"]
     FS[("filesystem<br/>store dir, venvs")]
     DB[("SQLite")]
     UV[("uv, Python")]
@@ -25,6 +27,7 @@ flowchart TD
     LINK --> CORE
     REG --> CORE
     PY --> CORE
+    OSV --> CORE
     STORE --> FS
     LINK --> FS
     REG --> DB
@@ -33,6 +36,8 @@ flowchart TD
     CLI -.-> LINK
     CLI -.-> REG
     CLI -.-> PY
+    CLI -.-> OSV
+    CLI -.-> VET
 ```
 
 Arrows mean "depends on". The dotted arrows are the composition root: only `cairn-cli` (`wiring.rs`) knows which
@@ -90,7 +95,7 @@ Ordered by value. D1 to D3 have full ADRs in section 5.
 | D5 | Split `Engine::sync` (157 lines, ten jobs) into named steps | Hardest function to change safely; every feature touched it | Small |
 | D6 | Check the `uv` version at startup | Resolver relies on uv's `pylock.toml` output and error text; an unsupported uv fails confusingly | Small |
 | D7 | Split `cairn-cli/src/main.rs` (about 1,500 lines) and `engine/tests/engine.rs` (about 2,000 lines) by feature | One file holds printer, deciders, formatting and every command | Small |
-| D8 | Remove two stale crate dependencies | `cairn-python` lists `cairn-link` but never uses it; `cairn-link` needs `cairn-store` only in tests | Trivial |
+| D8 | Remove a stale crate dependency | ~~`cairn-python` lists `cairn-link` but never uses it~~ (done); `cairn-link` needs `cairn-store` only in tests | Trivial |
 | D9 | Design parallel fetch before building it | **Done.** `SharedLock` is `Sync`, `Reporter` is `Sync`, the spinner shows only for a lone download | Medium |
 
 ### Evidence for D1: language knowledge inside `cairn-engine` (as found; fixed by ADR-1)
@@ -126,7 +131,6 @@ Ordered by value. D1 to D3 have full ADRs in section 5.
 - `cairn init --locked` for CI (ADR-5).
 - `cairn sweep` for stale `target/` folders (ADR-6).
 - Tune the download count (4, fixed) and re-time cold installs on a quiet network.
-- `cairn mv <new-path>`: move a project and repair the venv's absolute paths (also removes the D4 failure mode).
 - Persist the chosen dependency groups and extras so `init` does not flip-flop; then `--group` can also install.
 - macOS in CI (hardlinks behave the same; untested).
 
@@ -462,6 +466,36 @@ small here because idna is small; the point is the answer it gives for numpy-siz
 **Not done:** only same-variant versions are candidates (a project on another interpreter cannot take a copy built for
 this one); versions are compared as text, so "newest" is not a tie-break; questions run one at a time; a project's
 other packages can change when it moves (uv may re-pin them) and the report does not list that; no `--apply`.
+
+### ADR-9: `cairn vet`: a layered gate for packages, never a verdict of "safe"
+
+**Context.** Malicious packages (typosquats, hijacked releases, `.pth` payloads) are the likeliest way a dependency
+manager harms its user. The research behind this (`reports/`, not committed) found no cheap way to prove a package
+safe and several cheap ways to cut exposure.
+
+**Decision.** Four layers, each small, none claiming safety:
+1. *Lock time:* a cooldown (`--cooldown-days`, through uv's `--exclude-newer`) and the OSV `MAL-` feed, asked only
+   about packages new to the environment (`Engine::refuse_malware`). Off or fail-open when offline.
+2. *Before linking:* the engine's `Inspector` port (`cairn-core`), implemented in `wiring.rs` over `cairn-vet`, reads
+   the stored package and refuses on "high" findings. Local, so it works offline. Same `--no-malware-check` switch.
+3. *On demand:* `cairn vet <pkg> [--against v]` unpacks the wheel and reports; `--run` imports it in `bwrap` with
+   no network, an empty environment, decoy credentials, a seccomp deny list, no nested user namespaces and an 8 GiB
+   address-space cap, while `strace` runs outside and records opens, execs and connects.
+4. *Not built:* a threat feed of our own, a rule language, an LLM verdict, a registry proxy, eBPF, gVisor,
+   macOS/Windows sandboxes, typosquat and package-age signals (they need index metadata cairn does not fetch).
+
+**Consequences.** `cairn-vet` is std only, so the engine stays free of it. A seccomp deny list is weaker than an
+allow list but does not break packages. Detection rate against real malware is unmeasured; only false positives
+were checked (0 "high" in 20 popular packages). Python wheels only; npm and Cargo adapters are future work.
+
+### ADR-10: `cairn mv` rebuilds the environment instead of repairing it
+
+A venv holds absolute paths (script shebangs, `pyvenv.cfg`), so a moved one is broken. Rewriting them in place is
+fragile; the store makes a rebuild cost links only. `Engine::mv` renames the folder, deletes the old `.venv`, forgets
+the old registry id and runs `init` in the new place. Refused before anything moves: target exists, foreign packages
+in the venv, another cairn running in the project. Across disks `rename` fails, and the error says how to do it by
+hand. Not done: moving a project that was already moved by hand (run `cairn init` there; the stale record is
+forgotten by `gc`), and carrying packages installed outside cairn.
 
 ## 6. Not decided here
 

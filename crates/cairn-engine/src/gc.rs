@@ -159,11 +159,7 @@ impl Engine {
         // References per project: registry UNION receipt. A missing env yields an empty receipt.
         let mut refs: BTreeMap<ProjectId, BTreeSet<StoreKey>> = BTreeMap::new();
         for p in &projects {
-            let mut set = self.registry.referenced_keys(&p.id)?;
-            if let Ok(receipt) = self.receipts.load(&p.env) {
-                set.extend(receipt.installed());
-            }
-            refs.insert(p.id.clone(), set);
+            refs.insert(p.id.clone(), self.held_by(p)?);
         }
 
         let probe = DiskProbe {

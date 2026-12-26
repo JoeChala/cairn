@@ -5,9 +5,9 @@
 **A shared-store dependency manager.** Download each package once, keep it in one
 immutable store, and give every project a `.venv` that links into it.
 
-> **Status: Python support is complete; Cargo is not started.** `init`, `serve`, `import`, `ls`, `gc`
-> and `doctor` work for Python projects (resolution and downloads are delegated to
-> [`uv`](https://github.com/astral-sh/uv)). Pre-1.0: expect rough edges.
+> **Status: Python support is complete; Cargo is not started.** `init`, `serve`, `import`, `mv`, `ls`, `gc`,
+> `doctor`, `verify`, `audit`, `unify`, `sweep` and `vet` work for Python projects (resolution and downloads are
+> delegated to [`uv`](https://github.com/astral-sh/uv)). Pre-1.0: expect rough edges.
 
 ## Why
 
@@ -73,6 +73,8 @@ cairn adopt ~/code --dry-run       # move your existing projects onto cairn (pre
 cairn ls --unused                 # what could be reclaimed?
 cairn gc --dry-run                # what would be removed?
 cairn doctor                      # does the registry match reality?
+cairn -C ~/code/app mv ~/code/web # move a project folder and rebuild its .venv there
+cairn vet --run requests          # look inside a package, and import it in a sandbox, before installing
 ```
 
 - **`cairn init`** sets up `.venv` for the `pyproject.toml` in the current folder (it fails with a
@@ -157,6 +159,10 @@ cairn doctor                      # does the registry match reality?
   did not happen. Pass `--no-malware-check` to skip it. Ordinary vulnerabilities never block an install; `audit`
   reports those. The check runs after `uv` has resolved, and for a source-only package uv may run its build step to
   read metadata, so this gate is not a defence against a package that is not yet in the feed.
+  The same switch covers a second, local check: before a package is linked, cairn reads its files with the "high"
+  rules of `cairn vet` (below) and refuses the install if one fires, for example a `.pth` file that decodes and runs
+  data. The package stays in the store but not in your environment. This works offline and needs no feed, so it can
+  catch a package nobody has reported yet; it is a fixed set of rules, not a guarantee.
 - **`cairn vet <package>[==version] [--against <older version>]`** looks inside a package before you install it. It
   unpacks the wheel into a scratch folder, reads the files, and deletes the folder; nothing is installed or run. It
   reports code that runs on its own (a `.pth` file that imports, which runs at every Python start), data decoded and
@@ -178,9 +184,14 @@ cairn doctor                      # does the registry match reality?
   attempt to use them, and stops after 30 seconds. On Ubuntu 24.04 and later AppArmor may refuse user namespaces to ordinary
   programs; cairn then prints an example profile for `bwrap` and changes nothing itself. `--run` does run the
   package's import code, so the sandbox is all that stands between it and your machine: it shares your kernel, its
-  seccomp filter is a deny list (a dangerous call nobody listed still works), and it has no memory limit. Treat it as a way to watch a package, not as
-  a vault. If the package cannot be imported (a missing optional dependency, for example), cairn says so, because
+  seccomp filter is a deny list (a dangerous call nobody listed still works), and its memory cap (8 GiB of address
+  space) only stops a runaway allocation. Treat it as a way to watch a package, not as a vault. If the package cannot be imported (a missing optional dependency, for example), cairn says so, because
   what it does at import was then not seen.
+- **`cairn mv <new-folder>`** (with `-C <old-folder>`) moves a project and rebuilds its `.venv` at the new place. A
+  venv cannot simply be carried along, because its scripts name the interpreter by absolute path. The rebuild costs
+  links, not downloads, since every package is already in the store. It refuses if the new folder exists, if the
+  `.venv` holds packages cairn did not put there, or if the folders are on different disks (it says what to do
+  instead). The old registry record is dropped, which also removes the moved-symlink-project problem in `gc`.
 - **`--cooldown-days N`** (or `CAIRN_COOLDOWN_DAYS`) resolves only to files uploaded at least N days ago, through uv's
   `--exclude-newer`. Most malicious versions are pulled within hours, so 3 to 7 days avoids most of them. It is off by
   default, because uv records the setting in `uv.lock` and treats a different value as a stale lock: turning it on
@@ -277,6 +288,9 @@ database sits behind a trait.
 | [`cairn-engine`](crates/cairn-engine) | Orchestration: `init`, `serve`, `import`, `gc`, `ls`, `doctor`, conflict proposals, locking | done |
 | [`cairn-cli`](crates/cairn-cli) | The `cairn` binary (published as the `cairn-pm` crate) | done |
 | [`cairn-registry`](crates/cairn-registry) | SQLite index of projects and the store entries they use | done |
+| [`cairn-osv`](crates/cairn-osv) | `Advisories` over osv.dev (`audit`, the malware gate) | done |
+| [`cairn-sweep`](crates/cairn-sweep) | Finds stale `target/` folders (`sweep`) | done |
+| [`cairn-vet`](crates/cairn-vet) | File rules, package diff and the `bwrap` sandbox behind `vet` (std only) | done |
 | Cargo ecosystem | See the roadmap | planned |
 
 ## Building and testing

@@ -5,8 +5,8 @@
 //! It also records exactly which paths/dirs each artifact created, so removal is precise.
 //! It is written atomically (temp file + rename).
 
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use cairn_core::{
@@ -89,7 +89,9 @@ impl Receipts for JsonReceipts {
         let json = serde_json::to_vec_pretty(&raw).map_err(|e| LinkError(format!("serialize receipt: {e}")))?;
         let path = dir.join(FILE);
         let tmp = dir.join(format!("{FILE}.tmp-{}", std::process::id()));
-        fs::write(&tmp, json)
+        // Flushed before the rename: after a power cut the receipt is the old one or the new one, never empty.
+        File::create(&tmp)
+            .and_then(|mut f| f.write_all(&json).and_then(|_| f.sync_all()))
             .and_then(|_| fs::rename(&tmp, &path))
             .map_err(|e| {
                 let _ = fs::remove_file(&tmp);

@@ -194,17 +194,20 @@ an export line looks. Only `env_dir`, `is_environment` and `manifest_name` are r
 - Conflict proposals are parsed from uv's prose, so a change in uv's wording degrades to "no proposal"
   (the plain error), never to a wrong edit. Conflicts raised while *adding* packages in `serve` are
   reported but not proposed on, because the new spec is not in the manifest yet.
-- GC can break a **symlink-mode** project that was moved or renamed and not touched by cairn for longer
+- GC can break a **symlink-mode** project that was moved or renamed by hand and not touched by cairn for longer
   than the TTL: its registry path no longer exists, so it counts as gone, and unlike hardlinks symlinks
-  leave no link count to protect the packages. Hardlink and copy modes are unaffected. Fixing it needs
-  the link mode stored per project in the registry; run `cairn init` in a moved project to refresh it.
+  leave no link count to protect the packages. Hardlink and copy modes are unaffected. Use `cairn mv` to move a
+  project, or run `cairn init` in one that was moved by hand.
+- The store is fsynced file by file when an entry is committed, and receipts and manifests are fsynced before their
+  rename. The directory entries themselves are not fsynced, so a power cut can still lose the newest entry (it is
+  then fetched again), but not leave one with empty files.
 - The malware check matches the exact version OSV lists, so a new version of a known-bad name is not caught
   until it is reported. It runs after `uv` resolved, and a source-only package may run its build step while uv reads
   its metadata. A cooldown (`--cooldown-days`) and the check reduce exposure; neither proves a package safe.
 - `vet` reads files with fixed rules (no rule language, no scoring) and only for Python wheels. It does not
   inspect source distributions or compiled code. `vet --run` only imports the package: code that waits, checks its
   environment, or acts when a function is called is not seen, and a hostname lookup is reported without the name
-  because the sandbox has no network. The sandbox shares the host kernel, has no memory limit, and its
+  because the sandbox has no network. The sandbox shares the host kernel, caps address space at 8 GiB (no CPU or disk limit), and its
   seccomp filter is a hand-built deny list for x86_64 and aarch64 (other CPUs run without one and the report says so). Its precision was checked by hand on 20 popular packages, not measured against a malware corpus, so its
   detection rate is unknown.
 - `doctor` cannot discover environments the registry never recorded; there is no filesystem-wide scan.

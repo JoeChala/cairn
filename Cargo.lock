@@ -130,7 +130,6 @@ name = "cairn-python"
 version = "0.0.1"
 dependencies = [
  "cairn-core",
- "cairn-link",
  "serde",
  "tempfile",
  "toml",
