@@ -732,7 +732,14 @@ fn vet_summary(
     }
     let mut extra = (0, 0);
     if let Some(o) = sandbox {
-        out.push_str("imported in a sandbox (no network, fake home with decoy credentials, 30 s limit):\n");
+        let filter = if o.filtered {
+            "risky system calls blocked"
+        } else {
+            "NO system-call filter on this CPU"
+        };
+        out.push_str(&format!(
+            "imported in a sandbox (no network, fake home with decoy credentials, {filter}, 30 s limit):\n"
+        ));
         for f in &o.findings {
             let tag = if f.severity == Severity::High {
                 "HIGH  "

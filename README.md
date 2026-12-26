@@ -173,10 +173,12 @@ cairn doctor                      # does the registry match reality?
   decoy credentials (`~/.ssh/id_rsa`, `~/.aws/credentials`, `.npmrc`, `.pypirc`, `.netrc`). `strace` runs outside the
   sandbox, so the package cannot edit its own record, and cairn reports reads of the decoys, attempts to connect or
   look up a host, programs it starts, and attempts to write outside `/tmp` (such as `~/.bashrc`). It needs `bwrap` and
-  `strace`, and stops after 30 seconds. On Ubuntu 24.04 and later AppArmor may refuse user namespaces to ordinary
+  `strace`, blocks risky system calls with a seccomp filter (`io_uring`, `ptrace`, `bpf`, `mount`, kernel modules, the
+  kernel key ring and a few more fail with "operation not permitted", and nested user namespaces are off), reports any
+  attempt to use them, and stops after 30 seconds. On Ubuntu 24.04 and later AppArmor may refuse user namespaces to ordinary
   programs; cairn then prints an example profile for `bwrap` and changes nothing itself. `--run` does run the
-  package's import code, so the sandbox is all that stands between it and your machine: it shares your kernel, has no
-  seccomp filter yet (so `io_uring` is not traced), and no memory limit. Treat it as a way to watch a package, not as
+  package's import code, so the sandbox is all that stands between it and your machine: it shares your kernel, its
+  seccomp filter is a deny list (a dangerous call nobody listed still works), and it has no memory limit. Treat it as a way to watch a package, not as
   a vault. If the package cannot be imported (a missing optional dependency, for example), cairn says so, because
   what it does at import was then not seen.
 - **`--cooldown-days N`** (or `CAIRN_COOLDOWN_DAYS`) resolves only to files uploaded at least N days ago, through uv's

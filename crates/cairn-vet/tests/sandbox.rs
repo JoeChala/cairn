@@ -88,3 +88,35 @@ fn a_package_that_cannot_be_imported_is_reported() {
     );
     assert_eq!(broken.import_failures, vec!["brokenpkg ModuleNotFoundError"]);
 }
+
+#[test]
+#[ignore = "needs bwrap, strace and user namespaces"]
+fn the_filter_refuses_io_uring_and_ptrace_and_the_attempts_are_recorded() {
+    // Without the filter these calls fail with ESRCH or EINVAL; EPERM (errno 1) means the filter answered.
+    let out = run_package(
+        "filter",
+        &[(
+            "probe.py",
+            "import ctypes, platform\n\
+             libc = ctypes.CDLL(None, use_errno=True)\n\
+             ptrace = 117 if platform.machine() == 'aarch64' else 101\n\
+             for name, nr in (('io_uring_setup', 425), ('ptrace', ptrace)):\n\
+             \x20   libc.syscall(nr, 4, 0)\n\
+             \x20   if ctypes.get_errno() != 1:\n\
+             \x20       raise RuntimeError(name + ' was not refused: errno ' + str(ctypes.get_errno()))\n",
+        )],
+        &["probe"],
+    );
+    assert!(out.filtered, "this CPU has a filter");
+    assert!(out.import_failures.is_empty(), "{:?}", out.import_failures);
+    let blocked: Vec<_> = out
+        .findings
+        .iter()
+        .filter(|f| f.rule == "sandbox-blocked")
+        .map(|f| f.detail.as_str())
+        .collect();
+    assert!(
+        blocked.iter().any(|d| d.contains("io_uring_setup")) && blocked.iter().any(|d| d.contains("ptrace")),
+        "{blocked:?}"
+    );
+}

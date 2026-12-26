@@ -8,8 +8,8 @@
 //! What a run cannot show: malware that waits, checks where it runs, or only acts when a function is called.
 //! A quiet run therefore proves nothing about safety.
 //!
-//! shortcut: no seccomp filter, so `io_uring` can do file and network work the trace does not see. Add one
-//! (passed to bwrap with `--seccomp`) before relying on a quiet trace.
+//! A seccomp filter (see [`crate::seccomp`]) blocks the calls that would widen the attack on the shared kernel or
+//! hide work from the trace, and user namespaces are disabled inside. Attempts are traced and reported.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -54,6 +54,8 @@ pub struct Outcome {
     /// Modules that raised while importing (usually a missing optional dependency).
     pub import_failures: Vec<String>,
     pub lines_traced: usize,
+    /// Was the seccomp filter applied? `false` on a CPU the filter has no numbers for.
+    pub filtered: bool,
 }
 
 /// Is a sandbox possible here? `Err` carries what to tell the user.
@@ -95,10 +97,16 @@ pub fn preflight() -> Result<(), String> {
 /// The part of the bwrap command line that does not depend on the run: no network or processes shared, a
 /// root of `/usr` only, an empty environment.
 fn base_args() -> Vec<OsString> {
-    let mut a: Vec<OsString> = ["--unshare-all", "--die-with-parent", "--new-session", "--clearenv"]
-        .iter()
-        .map(Into::into)
-        .collect();
+    let mut a: Vec<OsString> = [
+        "--unshare-all",
+        "--unshare-user",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+    ]
+    .iter()
+    .map(Into::into)
+    .collect();
     for (k, v) in [
         ("PATH", "/usr/bin:/bin"),
         ("HOME", HOME),
@@ -125,6 +133,8 @@ fn base_args() -> Vec<OsString> {
         a.extend(["--symlink", "usr/lib64", "/lib64"].map(OsString::from));
     }
     a.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"].map(OsString::from));
+    // No user namespaces inside the sandbox: they are how a process gets capabilities to reach more of the kernel.
+    a.push("--disable-userns".into());
     a
 }
 
@@ -140,25 +150,41 @@ pub fn run(r: &Run) -> Result<Outcome, String> {
     fs::write(&resolv, format!("nameserver {DNS}\n")).map_err(|e| io("write resolv.conf", e))?;
     let (trace, errors) = (r.scratch.join("trace.txt"), r.scratch.join("stderr.txt"));
 
-    let mut cmd = Command::new("strace");
-    cmd.args([
-        "-f",
-        "-qq",
-        "-s",
-        "256",
-        "-e",
-        "trace=openat,open,execve,connect,sendto,sendmsg",
-        "-o",
-    ])
-    .arg(&trace)
-    .arg("bwrap")
-    .args(base_args())
-    .args(["--ro-bind"])
-    .args([&home, Path::new(HOME)])
-    .arg("--ro-bind")
-    .args([resolv.as_path(), Path::new("/etc/resolv.conf")])
-    .arg("--ro-bind")
-    .args([r.package_dir, Path::new("/pkg")]);
+    // The filter reaches bwrap as file descriptor 3. Rust cannot hand a child an extra descriptor without `unsafe`,
+    // so a tiny `sh` opens it and executes strace; the arguments pass as arguments, never as shell text.
+    let filter = crate::seccomp::filter();
+    let mut cmd = if filter.is_some() {
+        let path = r.scratch.join("seccomp.bpf");
+        fs::write(&path, filter.as_deref().unwrap_or_default()).map_err(|e| io("write seccomp filter", e))?;
+        let mut c = Command::new("sh");
+        c.args(["-c", "exec 3<\"$1\"; shift; exec \"$@\"", "sh"])
+            .arg(path)
+            .arg("strace");
+        c
+    } else {
+        Command::new("strace")
+    };
+    let calls = format!(
+        "trace=openat,open,execve,connect,sendto,sendmsg,{}",
+        crate::seccomp::denied_names().collect::<Vec<_>>().join(",")
+    );
+    cmd.args(["-f", "-qq", "-s", "256", "-e"])
+        .arg(calls)
+        .arg("-o")
+        .arg(&trace)
+        .arg("bwrap")
+        .args(if filter.is_some() {
+            vec!["--seccomp", "3"]
+        } else {
+            Vec::new()
+        })
+        .args(base_args())
+        .args(["--ro-bind"])
+        .args([&home, Path::new(HOME)])
+        .arg("--ro-bind")
+        .args([resolv.as_path(), Path::new("/etc/resolv.conf")])
+        .arg("--ro-bind")
+        .args([r.package_dir, Path::new("/pkg")]);
     // An interpreter outside /usr (a uv-managed Python, say) is made visible read-only at its own path.
     if !r.python.starts_with("/usr") {
         if let Some(prefix) = r.python.parent().and_then(Path::parent) {
@@ -194,7 +220,15 @@ pub fn run(r: &Run) -> Result<Outcome, String> {
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .unwrap_or_default();
     let stderr = fs::read_to_string(&errors).unwrap_or_default();
-    let mut findings = analyse_trace(&text, &r.python.to_string_lossy());
+    let python = r.python.to_string_lossy();
+    // A sandbox that never started the interpreter saw nothing, which must not look like a clean run.
+    if !timed_out && !interpreter_started(&text, &python) {
+        return Err(format!(
+            "the sandbox did not start the interpreter, so nothing was checked:\n{}",
+            stderr.trim()
+        ));
+    }
+    let mut findings = analyse_trace(&text, &python);
     if timed_out {
         findings.push(Finding {
             severity: Severity::Review,
@@ -212,6 +246,15 @@ pub fn run(r: &Run) -> Result<Outcome, String> {
             .map(str::to_owned)
             .collect(),
         lines_traced: text.lines().count(),
+        filtered: filter.is_some(),
+    })
+}
+
+/// Did the traced sandbox get as far as starting the interpreter?
+fn interpreter_started(trace: &str, python: &str) -> bool {
+    trace.lines().any(|l| {
+        let call = l.split_once(' ').map_or(l, |(_, rest)| rest);
+        !call.contains("= -1 ") && call.strip_prefix("execve(").and_then(quoted) == Some(python)
     })
 }
 
@@ -296,6 +339,18 @@ pub fn analyse_trace(trace: &str, python: &str) -> Vec<Finding> {
                     format!("read {path}, the environment of a process"),
                 );
             }
+        } else if let Some(name) = blocked(call) {
+            // io_uring is how a program hides file and network work from a tracer; the rest are escape tools.
+            let sev = if name.starts_with("io_uring") {
+                Severity::Review
+            } else {
+                Severity::High
+            };
+            add(
+                sev,
+                "sandbox-blocked",
+                format!("tried the system call {name}, which the sandbox refuses"),
+            );
         } else if call.starts_with("connect(") || call.starts_with("sendto(") || call.starts_with("sendmsg(") {
             let Some(addr) = inet_addr(call) else { continue };
             let (ip, port) = addr;
@@ -319,6 +374,12 @@ pub fn analyse_trace(trace: &str, python: &str) -> Vec<Finding> {
     }
     out.sort_by_key(|f| std::cmp::Reverse(f.severity));
     out
+}
+
+/// The name of a denied system call that the filter refused, from a line like `ptrace(...) = -1 EPERM (...)`.
+fn blocked(call: &str) -> Option<&str> {
+    let name = &call[..call.find('(')?];
+    (call.contains("= -1 EPERM") && crate::seccomp::denied_names().any(|d| d == name)).then_some(name)
 }
 
 /// The first double-quoted string in `s`.
@@ -413,6 +474,9 @@ mod tests {
 274761 connect(3, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("192.0.2.53")}, 16) = -1 ENETUNREACH (Network is unreachable)
 274761 connect(4, {sa_family=AF_INET6, sin6_port=htons(443), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:db8::1", &sin6_addr), sin6_scope_id=0}, 28) = -1 ENETUNREACH (Network is unreachable)
 274761 connect(5, {sa_family=AF_INET, sin_port=htons(8000), sin_addr=inet_addr("127.0.0.1")}, 16) = -1 ENETUNREACH (Network is unreachable)
+274761 io_uring_setup(8, {flags=0}) = -1 EPERM (Operation not permitted)
+274761 ptrace(PTRACE_TRACEME) = -1 EPERM (Operation not permitted)
+274761 bpf(BPF_PROG_LOAD, {}, 8) = 3
 274762 execve("/usr/bin/curl", ["/usr/bin/curl", "-s", "http://example.com"], 0x1bcf40e0 /* 5 vars */) = 0
 274763 execve("/usr/bin/uname", ["uname"], 0x1 /* 5 vars */) = 0
 274764 execve("/usr/bin/missing", ["missing"], 0x1 /* 5 vars */) = -1 ENOENT (No such file or directory)
@@ -472,6 +536,21 @@ mod tests {
             "{g:?}"
         );
         assert!(
+            g.iter().any(|(s, r, d)| *s == Severity::Review
+                && *r == "sandbox-blocked"
+                && d.contains("system call io_uring_setup")),
+            "{g:?}"
+        );
+        assert!(
+            g.iter()
+                .any(|(s, r, d)| *s == Severity::High && *r == "sandbox-blocked" && d.contains("system call ptrace")),
+            "{g:?}"
+        );
+        assert!(
+            !g.iter().any(|(_, _, d)| d.contains("bpf")),
+            "a call that was not refused is not reported: {g:?}"
+        );
+        assert!(
             g.contains(&(Severity::Review, "sandbox-exec", "starts /usr/bin/uname")),
             "{g:?}"
         );
@@ -489,6 +568,16 @@ mod tests {
             assert!(!text.contains(noise), "{noise} is not a finding: {text}");
         }
         assert_eq!(f[0].severity, Severity::High, "worst first");
+    }
+
+    #[test]
+    fn a_trace_without_the_interpreter_starting_means_the_sandbox_did_not_run() {
+        assert!(interpreter_started(TRACE, "/usr/bin/python3"));
+        assert!(!interpreter_started(
+            "1 execve(\"/usr/bin/bwrap\", [], 0) = 0\n",
+            "/usr/bin/python3"
+        ));
+        assert!(!interpreter_started("", "/usr/bin/python3"));
     }
 
     #[test]

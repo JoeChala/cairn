@@ -204,8 +204,8 @@ an export line looks. Only `env_dir`, `is_environment` and `manifest_name` are r
 - `vet` reads files with fixed rules (no rule language, no scoring) and only for Python wheels. It does not
   inspect source distributions or compiled code. `vet --run` only imports the package: code that waits, checks its
   environment, or acts when a function is called is not seen, and a hostname lookup is reported without the name
-  because the sandbox has no network. The sandbox has no seccomp filter (io_uring is untraced), no memory
-  limit, and shares the host kernel. Its precision was checked by hand on 20 popular packages, not measured against a malware corpus, so its
+  because the sandbox has no network. The sandbox shares the host kernel, has no memory limit, and its
+  seccomp filter is a hand-built deny list for x86_64 and aarch64 (other CPUs run without one and the report says so). Its precision was checked by hand on 20 popular packages, not measured against a malware corpus, so its
   detection rate is unknown.
 - `doctor` cannot discover environments the registry never recorded; there is no filesystem-wide scan.
 - Only plain requirements files import; see above for what is rejected.

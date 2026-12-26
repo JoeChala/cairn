@@ -7,6 +7,7 @@
 //! visible to a file scan.
 
 pub mod sandbox;
+pub mod seccomp;
 
 use std::collections::BTreeSet;
 use std::fs;
