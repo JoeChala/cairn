@@ -162,6 +162,8 @@ pub enum EngineError {
     NoManifest(PathBuf),
     NothingToServe,
     UnsupportedLanguage(String),
+    /// `serve` would start a Python project in a folder that belongs to another language (the file says which).
+    OtherLanguage(String),
     NotAnEnvironment(PathBuf),
     /// A virtualenv cairn did not make, already holding packages: linking into it would mix two installers.
     ForeignEnvironment {
@@ -195,6 +197,11 @@ impl fmt::Display for EngineError {
             Self::NothingToServe => write!(
                 f,
                 "nothing to serve: name at least one package, or run in a directory that has a pyproject.toml"
+            ),
+            Self::OtherLanguage(file) => write!(
+                f,
+                "this folder has a {file} and no pyproject.toml; cairn installs only Python packages, so these names \
+                 would come from PyPI. If that is what you want, pass --lang python"
             ),
             Self::UnsupportedLanguage(l) => write!(f, "language `{l}` is not supported yet (only python)"),
             Self::ForeignEnvironment { path, packages } => write!(
@@ -341,6 +348,10 @@ impl Engine {
             Some(m) => (m, false),
             None if specs.is_empty() => return Err(EngineError::NothingToServe),
             None => {
+                // The same names exist on PyPI as unrelated packages, so guessing here could install anything.
+                if let Some(file) = eco.other_manifest(&dir).filter(|_| opts.lang.is_none()) {
+                    return Err(EngineError::OtherLanguage(file.to_string()));
+                }
                 let m = eco.editor().create(&dir, &popts)?;
                 rep.event(Event::CreatedManifest(&m.path));
                 (m, true)

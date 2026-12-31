@@ -110,6 +110,9 @@ impl Ecosystem for Fake {
     fn foreign_packages(&self, env: &Path) -> usize {
         cairn_python::foreign_packages(env)
     }
+    fn other_manifest(&self, dir: &Path) -> Option<&str> {
+        dir.join("package.json").is_file().then_some("package.json")
+    }
     fn foreign_locks(&self) -> &[&str] {
         &["poetry.lock"]
     }
@@ -2135,4 +2138,21 @@ fn a_package_the_inspector_flags_is_stored_but_never_linked_unless_the_check_is_
     assert!(err.to_string().contains("--no-malware-check"), "{err}");
 
     assert_eq!(rig.init(&dir).unwrap().linked, 1, "with the check off it installs");
+}
+
+#[test]
+fn serve_will_not_start_a_project_next_to_another_languages_manifest_unless_told_the_language() {
+    let rig = Rig::new();
+    let dir = rig.project("web");
+    fs::write(dir.join("package.json"), "{}").unwrap();
+
+    let err = rig.serve(&dir, &["alpha"]).unwrap_err();
+    assert!(matches!(err, EngineError::OtherLanguage(_)), "{err}");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "nothing was created");
+
+    let told = Options {
+        lang: Some("fake".into()),
+        ..Options::default()
+    };
+    rig.engine.serve(&dir, &["alpha".into()], &told, &Silent).unwrap();
 }

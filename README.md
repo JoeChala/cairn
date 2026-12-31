@@ -61,7 +61,7 @@ The design is explained in [docs/DESIGN.md](docs/DESIGN.md).
 ## Usage
 
 ```bash
-cairn serve requests "flask>=3"   # no pyproject.toml? one is created. Adds the packages and builds .venv
+cairn serve requests "flask>=3"   # no pyproject.toml? one is created (not next to a package.json). Builds .venv
 cairn init                        # pyproject.toml already here? build .venv from it
 cairn import requirements.txt     # start a project from an existing requirements file
 cairn remove requests             # take a package out of pyproject.toml and .venv

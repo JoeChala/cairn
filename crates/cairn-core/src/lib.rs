@@ -143,6 +143,10 @@ pub trait Ecosystem: Send + Sync {
     fn foreign_packages(&self, _env: &Path) -> usize {
         0
     }
+    /// Another language's manifest found in `dir`, which makes a new project of this one there look like a mistake.
+    fn other_manifest(&self, _dir: &Path) -> Option<&str> {
+        None
+    }
     /// Other tools' lock files; cairn resolves on its own and would not honour their pins.
     fn foreign_locks(&self) -> &[&str] {
         &[]

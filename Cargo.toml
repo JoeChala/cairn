@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/cairn-core", "crates/cairn-store", "crates/cairn-link", "crates/cairn-registry", "crates/cairn-python", "crates/cairn-osv", "crates/cairn-sweep", "crates/cairn-vet", "crates/cairn-engine", "crates/cairn-cli"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 rust-version = "1.89"

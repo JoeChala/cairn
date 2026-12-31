@@ -168,6 +168,10 @@ impl Ecosystem for PythonEcosystem {
         layout::foreign_packages(env)
     }
 
+    fn other_manifest(&self, dir: &Path) -> Option<&str> {
+        dir.join("package.json").is_file().then_some("package.json")
+    }
+
     fn foreign_locks(&self) -> &[&str] {
         &["poetry.lock", "pdm.lock", "Pipfile.lock"]
     }

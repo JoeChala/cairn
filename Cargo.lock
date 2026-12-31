@@ -75,11 +75,11 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "cairn-core"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "cairn-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cairn-core",
  "cairn-link",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-link"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cairn-core",
  "cairn-store",
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-osv"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cairn-core",
  "serde_json",
@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-pm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cairn-core",
  "cairn-engine",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-python"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cairn-core",
  "serde",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-registry"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cairn-core",
  "rusqlite",
@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cairn-core",
  "sha2",
@@ -153,11 +153,11 @@ dependencies = [
 
 [[package]]
 name = "cairn-sweep"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "cairn-vet"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "cc"
