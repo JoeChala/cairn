@@ -1,11 +1,11 @@
 name: End-to-end (real uv + PyPI)
 
 # These tests talk to the real package index, so they are kept out of the required CI:
-# a PyPI hiccup must not block a merge. They run on main, weekly (to catch uv changes,
+# a PyPI hiccup must not block a merge. They run on main and release branches, weekly (to catch uv changes,
 # since cairn parses uv's output), and on demand.
 on:
   push:
-    branches: [main]
+    branches: [main, 'release/**']
   schedule:
     - cron: "17 5 * * 1"
   workflow_dispatch:

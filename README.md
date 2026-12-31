@@ -340,3 +340,7 @@ cargo test -p cairn-vet --test sandbox -- --ignored   # needs bwrap, strace and 
 3. More conflict shapes (transitive against transitive, `requires-python`).
 
 Known limitations are listed in [docs/DESIGN.md](docs/DESIGN.md).
+
+## License
+
+[MIT](LICENSE).

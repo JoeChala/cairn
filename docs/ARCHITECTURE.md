@@ -121,9 +121,8 @@ Ordered by value. D1 to D3 have full ADRs in section 5.
 ## 4. Feature backlog
 
 **Now (ship what exists)**
-- `LICENSE-MIT` and `LICENSE-APACHE` (Cargo already declares both).
 - Commit the uncommitted work in logical pieces; push `dev` and fix whatever the first GitHub Actions run finds.
-- Tag `0.1.0`; build Linux release binaries in CI; publish `cairn-pm`.
+- Build Linux release binaries in CI; publish `cairn-pm`.
 - Use it on real projects for two weeks before building more.
 
 **Next** (the order that makes cairn stand out: ADR-7, ADR-4, ADR-5, ADR-6)
